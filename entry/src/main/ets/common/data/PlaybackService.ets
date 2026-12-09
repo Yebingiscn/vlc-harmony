@@ -1900,8 +1900,9 @@ export class PlaybackService {
     hilog.info(LOG_DOMAIN, LOG_TAG, '[VLC] loadCurrent uri=%{public}s videoOut=%{public}s',
       item.uri, this.videoOutId);
 
+    const openWithFd: boolean = needsFdOpen(item.uri);
     let media: Media | null = null;
-    if (needsFdOpen(item.uri)) {
+    if (openWithFd) {
       try {
         const file = fs.openSync(item.uri, fs.OpenMode.READ_ONLY);
         hilog.info(LOG_DOMAIN, LOG_TAG, '[VLC] openSync ok fd=%{public}d uri=%{public}s', file.fd, item.uri);
@@ -1927,12 +1928,13 @@ export class PlaybackService {
       return;
     }
 
-    // file://docs 通过文档提供方的 fd 读取。OHCodec 输出队列现在会主动施加
-    // 背压，无需再用 4 秒缓存掩盖卡顿；保留 VLC 标准的一秒缓冲，让 4K 硬解
-    // 在时钟启动前完成预热。普通本地文件和网络串流不受影响。
-    if (needsFdOpen(item.uri)) {
-      media.addOption(':file-caching=1000');
-      hilog.info(LOG_DOMAIN, LOG_TAG, '[VLC] document fd file cache: 1000 ms');
+    // VLC 在 seek 后会按 file-caching 重新缓冲。本地音乐使用较短的缓冲，
+    // 文档视频保留一秒作为高分辨率硬解的预热时间。
+    const localAudio: boolean = item.type === 1 && (openWithFd || mrl.startsWith('file:///') || mrl.startsWith('/'));
+    if (localAudio || openWithFd) {
+      const cacheMs: number = localAudio ? 300 : 1000;
+      media.addOption(`:file-caching=${cacheMs}`);
+      hilog.info(LOG_DOMAIN, LOG_TAG, '[VLC] file cache: %{public}d ms', cacheMs);
     }
 
     // 硬件加速(对应 Android VLCOptions.setMediaOptions):-1 自动不干预(OHOS 默认优先硬解,

@@ -1919,6 +1919,159 @@ index 869a5eb..058de54 100644
  if HAVE_LINUX
  libvlccore_la_SOURCES += \
  	linux/cpu.c \
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 69488a6..59b11a9 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -123,6 +123,7 @@ struct decoder_owner_sys_t
+     bool b_waiting;
+     bool b_first;
+     bool b_has_data;
++    vlc_tick_t i_waiting_audio_pts;
+ 
+     /* Flushing */
+     bool flushing;
+@@ -1173,6 +1174,14 @@ static int DecoderPlayAudio( decoder_t *p_dec, block_t *p_audio,
+     vlc_mutex_lock( &p_owner->lock );
+     if( p_owner->b_waiting )
+     {
++        if( !p_owner->b_has_data )
++        {
++            /* An in-flight pre-seek block can reach this point before flush. */
++            vlc_fifo_Lock( p_owner->p_fifo );
++            if( !p_owner->flushing )
++                p_owner->i_waiting_audio_pts = p_audio->i_pts;
++            vlc_fifo_Unlock( p_owner->p_fifo );
++        }
+         p_owner->b_has_data = true;
+         vlc_cond_signal( &p_owner->wait_acknowledge );
+     }
+@@ -2280,6 +2289,7 @@ void input_DecoderStartWait( decoder_t *p_dec )
+     vlc_mutex_lock( &p_owner->lock );
+     p_owner->b_first = true;
+     p_owner->b_has_data = false;
++    p_owner->i_waiting_audio_pts = VLC_TICK_INVALID;
+     p_owner->b_waiting = true;
+     vlc_cond_signal( &p_owner->wait_request );
+     vlc_mutex_unlock( &p_owner->lock );
+@@ -2297,7 +2307,7 @@ void input_DecoderStopWait( decoder_t *p_dec )
+     vlc_mutex_unlock( &p_owner->lock );
+ }
+ 
+-void input_DecoderWait( decoder_t *p_dec )
++vlc_tick_t input_DecoderWait( decoder_t *p_dec )
+ {
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+ 
+@@ -2320,7 +2330,9 @@ void input_DecoderWait( decoder_t *p_dec )
+         vlc_fifo_Unlock( p_owner->p_fifo );
+         vlc_cond_wait( &p_owner->wait_acknowledge, &p_owner->lock );
+     }
++    const vlc_tick_t i_audio_pts = p_owner->i_waiting_audio_pts;
+     vlc_mutex_unlock( &p_owner->lock );
++    return i_audio_pts;
+ }
+ 
+ void input_DecoderFrameNext( decoder_t *p_dec, vlc_tick_t *pi_duration )
+diff --git a/src/input/decoder.h b/src/input/decoder.h
+index 5b39e3e..2df7eea 100644
+--- a/src/input/decoder.h
++++ b/src/input/decoder.h
+@@ -51,7 +51,7 @@ void input_DecoderStartWait( decoder_t * );
+ /**
+  * This function waits for the decoder to actually receive data.
+  */
+-void input_DecoderWait( decoder_t * );
++vlc_tick_t input_DecoderWait( decoder_t * );
+ 
+ /**
+  * This function exits the waiting mode of the decoder.
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index d64ce58..d55e985 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -171,6 +171,7 @@ struct es_out_sys_t
+ 
+     /* Used for buffering */
+     bool        b_buffering;
++    bool        b_seek_buffering;
+     vlc_tick_t  i_buffering_extra_initial;
+     vlc_tick_t  i_buffering_extra_stream;
+     vlc_tick_t  i_buffering_extra_system;
+@@ -647,6 +648,7 @@ static void EsOutChangePosition( es_out_t *out )
+     }
+ 
+     p_sys->b_buffering = true;
++    p_sys->b_seek_buffering = false;
+     p_sys->i_buffering_extra_initial = 0;
+     p_sys->i_buffering_extra_stream = 0;
+     p_sys->i_buffering_extra_system = 0;
+@@ -699,7 +701,10 @@ static void EsOutDecodersStopBuffering( es_out_t *out, bool b_forced )
+ 
+     msg_Dbg( p_sys->p_input, "Stream buffering done (%d ms in %d ms)",
+               (int)(i_stream_duration/1000), (int)(i_system_duration/1000) );
++    const bool b_audio_seek = p_sys->b_seek_buffering && !p_sys->b_paused &&
++                              !b_forced && p_sys->video.i_count == 0;
+     p_sys->b_buffering = false;
++    p_sys->b_seek_buffering = false;
+     p_sys->i_preroll_end = -1;
+     p_sys->i_prev_stream_level = -1;
+ 
+@@ -710,13 +715,17 @@ static void EsOutDecodersStopBuffering( es_out_t *out, bool b_forced )
+     }
+ 
+     const vlc_tick_t i_decoder_buffering_start = mdate();
++    vlc_tick_t i_audio_pts = VLC_TICK_INVALID;
+     for( int i = 0; i < p_sys->i_es; i++ )
+     {
+         es_out_id_t *p_es = p_sys->es[i];
+ 
+         if( !p_es->p_dec || p_es->fmt.i_cat == SPU_ES )
+             continue;
+-        input_DecoderWait( p_es->p_dec );
++        const vlc_tick_t i_pts = input_DecoderWait( p_es->p_dec );
++        if( b_audio_seek && p_es == p_sys->audio.p_main_es &&
++            p_es->p_pgrm == p_sys->p_pgrm )
++            i_audio_pts = i_pts;
+         if( p_es->p_dec_record )
+             input_DecoderWait( p_es->p_dec_record );
+     }
+@@ -731,8 +740,23 @@ static void EsOutDecodersStopBuffering( es_out_t *out, bool b_forced )
+     const vlc_tick_t i_wakeup_delay = 10*1000; /* FIXME CLEANUP thread wake up time*/
+     const vlc_tick_t i_current_date = p_sys->b_paused ? p_sys->i_pause_date : mdate();
+ 
+-    input_clock_ChangeSystemOrigin( p_sys->p_pgrm->p_clock, true,
+-                                    i_current_date + i_wakeup_delay - i_buffering_duration );
++    vlc_tick_t i_origin = i_current_date + i_wakeup_delay - i_buffering_duration;
++    if( i_audio_pts > i_stream_start && i_audio_pts - i_stream_start <= i_stream_duration )
++    {
++        /* Compressed audio can need more preroll than the demuxer declared.
++         * Align the clock to the first decoded PCM after a pure audio seek,
++         * leaving 30 ms beyond the normal wakeup delay for the renderer. */
++        const vlc_tick_t i_extra = (i_audio_pts - i_stream_start) * p_sys->i_rate /
++                                  INPUT_RATE_DEFAULT - i_preroll_duration;
++        if( i_extra > VLC_TICK_FROM_MS(30) && i_extra <= VLC_TICK_FROM_MS(250) )
++        {
++            const vlc_tick_t i_adjustment = i_extra - VLC_TICK_FROM_MS(30);
++            i_origin -= i_adjustment;
++            msg_Dbg( p_sys->p_input, "Audio seek clock advanced by %" PRId64 " ms",
++                     (int64_t)(i_adjustment / 1000) );
++        }
++    }
++    input_clock_ChangeSystemOrigin( p_sys->p_pgrm->p_clock, true, i_origin );
+ 
+     for( int i = 0; i < p_sys->i_es; i++ )
+     {
+@@ -2813,7 +2837,9 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+         const vlc_tick_t i_date = va_arg( args, vlc_tick_t );
+ 
+         assert( i_date == -1 );
++        const bool b_was_buffering = p_sys->b_buffering;
+         EsOutChangePosition( out );
++        p_sys->b_seek_buffering = !b_was_buffering;
+ 
+         return VLC_SUCCESS;
+     }
 diff --git a/src/input/clock.c b/src/input/clock.c
 index 3099cfe..b32982e 100644
 --- a/src/input/clock.c
