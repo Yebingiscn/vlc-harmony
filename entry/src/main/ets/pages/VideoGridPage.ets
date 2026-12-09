@@ -206,6 +206,7 @@ export struct VideoGridPage {
   @Local importCurrent: number = 0;
   @Local importTotal: number = 0;
   @Local fabBottom: number = AppDimens.floating_content_bottom_inset;
+  @Local gridColumns: number = 2;
   @Param settingsVersion: number = 0;
   @Param searchMode: boolean = false;
   @Param searchQuery: string = '';
@@ -506,6 +507,7 @@ export struct VideoGridPage {
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const h: number = Number(newArea.height);
       this.fabBottom = Math.max(16, Math.min(AppDimens.floating_content_bottom_inset, h - 64));
+      this.gridColumns = AppDimens.mediaGridColumns(Number(newArea.width));
     })
     .backgroundColor($r('app.color.background_default'))
     .bindSheet(this.showContext, this.contextSheet(), {
@@ -911,7 +913,7 @@ export struct VideoGridPage {
         }
       }).key((item: MediaWrapper) => item.uri + (MediaLibrary.isVideoFav(item.uri) ? '|1' : '|0')).virtualScroll()
     }
-    .columnsTemplate('1fr 1fr')
+    .columnsTemplate(AppDimens.mediaGridTemplate(this.gridColumns))
     .columnsGap(8)
     .rowsGap(8)
     .padding({ left: 4, right: 4, top: 4 })
@@ -1085,7 +1087,7 @@ export struct VideoGridPage {
         }
       }).key((folder: Folder) => folder.path.length > 0 ? folder.path : folder.title).virtualScroll()
     }
-    .columnsTemplate('1fr 1fr')
+    .columnsTemplate(AppDimens.mediaGridTemplate(this.gridColumns))
     .columnsGap(8)
     .rowsGap(8)
     .padding({ left: 4, right: 4, top: 4 })

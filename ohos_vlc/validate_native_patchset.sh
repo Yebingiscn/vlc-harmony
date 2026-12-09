@@ -110,6 +110,8 @@ git -C "$WORK_DIR/vlc" apply --check "$ROOT_DIR/patches/0031-vlc-ohcodec-content
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0031-vlc-ohcodec-content-adaptive-policy.patch"
 git -C "$WORK_DIR/vlc" apply --check "$ROOT_DIR/patches/0032-vlc-ohaudiosuite-effects.patch"
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0032-vlc-ohaudiosuite-effects.patch"
+git -C "$WORK_DIR/vlc" apply --check "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch"
+git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch"
 cp "$ROOT_DIR/audio/ohos_audio_effects.c" "$ROOT_DIR/audio/ohos_audio_effects.h" "$WORK_DIR/vlc/modules/audio_output/"
 grep -Fq 'libvlc_media_player_set_ohos_audio_effect' "$WORK_DIR/vlc/lib/libvlc.sym"
 grep -Fxq 'libvlc_media_player_get_ohos_audio_effect_max_preset' "$WORK_DIR/vlc/lib/libvlc.sym"

@@ -67,6 +67,7 @@ export struct MainPage {
   private refreshingCurrentTab: boolean = false;
   @Local currentTab: string = 'video';
   @Local currentTabIndex: number = 0;
+  @Local pageShown: boolean = false;
   @Local scanning: boolean = false;
   @Local showFab: boolean = false;
   @Local showDisplaySettings: boolean = false;
@@ -463,6 +464,7 @@ export struct MainPage {
               AudioBrowserPage({
                 vm: this.audioBrowser,
                 controller: this.audioTabsController,
+                active: this.pageShown && this.currentTab === 'audio',
                 artistScroller: this.audioArtistScroller,
                 albumListScroller: this.audioAlbumListScroller,
                 albumGridScroller: this.audioAlbumGridScroller,
@@ -669,6 +671,7 @@ export struct MainPage {
       mode: HideMode.SCROLL_UP
     })
     .onShown(() => {
+      this.pageShown = true;
       // 从 VideoPlayer/AudioPlayer 等子页面返回时触发,
       // 自增版本号让 PlaylistsPage 通过 @Monitor('playlistsVersion') 重新拉数据。
       this.playlistsVersion++;
@@ -679,6 +682,9 @@ export struct MainPage {
         this.goToArtistName = artist;
         this.goToArtistVersion++;
       }
+    })
+    .onHidden(() => {
+      this.pageShown = false;
     })
     .onBackPressed(() => {
       // 选择模式优先退出选择,搜索模式其次退出搜索,最后交给系统

@@ -57,8 +57,23 @@ class TagReader {
 /** MP3/ID3、FLAC/Vorbis、Ogg/Opus 和 M4A 的内嵌歌词。 */
 export class EmbeddedLyrics {
   private static readonly MAX_TEXT: number = 1024 * 1024;
+  private static readonly pendingLoads: Map<string, Promise<LyricsDocument>> = new Map();
 
   static async load(uri: string): Promise<LyricsDocument> {
+    const pending: Promise<LyricsDocument> | undefined = EmbeddedLyrics.pendingLoads.get(uri);
+    if (pending !== undefined) {
+      return pending;
+    }
+    const loading: Promise<LyricsDocument> = EmbeddedLyrics.readTags(uri);
+    EmbeddedLyrics.pendingLoads.set(uri, loading);
+    try {
+      return await loading;
+    } finally {
+      EmbeddedLyrics.pendingLoads.delete(uri);
+    }
+  }
+
+  private static async readTags(uri: string): Promise<LyricsDocument> {
     let file: fs.File | null = null;
     try {
       if (!uri.length || /^(https?|rtsp|mms):/i.test(uri)) {

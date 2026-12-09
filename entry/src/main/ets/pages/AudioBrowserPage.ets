@@ -2,7 +2,7 @@ import { NATIVE_BOTTOM_SHEET_RADIUS } from '../common/constants/BottomSheetStyle
 import { UiFeedback } from '../common/utils/UiFeedback';
 import { MediaLibrary } from '../common/data/MediaLibrary';
 import { audioAlbumArtist, audioAlbumKey, audioTag, audioTagKey } from '../common/data/AudioLibraryIdentity';
-import { PlaybackService, QueueItem } from '../common/data/PlaybackService';
+import { PlaybackListener, PlaybackService, QueueItem } from '../common/data/PlaybackService';
 import { AudioPlayerRoute, NavController } from '../common/data/NavController';
 import { EmptyStateView } from '../common/components/EmptyStateView';
 import { FloatingAddButton } from '../common/components/FloatingAddButton';
@@ -59,6 +59,16 @@ class AlbumPlaybackRequest {
   }
 }
 
+class AudioTrackTransition {
+  readonly trackPrefix: string;
+  readonly sharedPrefix: string;
+
+  constructor(trackPrefix: string, sequence: number) {
+    this.trackPrefix = trackPrefix;
+    this.sharedPrefix = `${trackPrefix}:${sequence}`;
+  }
+}
+
 class ArtistGroup {
   key: string;
   name: string;
@@ -73,12 +83,13 @@ class ArtistGroup {
 // ---- ViewModel ----
 
 @ObservedV2
-export class AudioBrowserVM {
+export class AudioBrowserVM implements PlaybackListener {
   @Trace artistGroups: ArtistGroup[] = [];
   @Trace albums: AlbumCard[] = [];
   @Trace tracks: Track[] = [];
   @Trace genres: Track[][] = [];
   @Trace genreNames: string[] = [];
+  @Trace playingTrackUri: string = '';
   @Trace loading: boolean = true;
   @Trace tabIndex: number = 0;
   @Trace emptyState: EmptyLoadingState = EmptyLoadingState.LOADING;
@@ -96,6 +107,10 @@ export class AudioBrowserVM {
     ignorePunctuation: false,
     caseFirst: 'upper'
   });
+
+  onQueueChanged(): void {
+    this.playingTrackUri = PlaybackService.getCurrent()?.uri ?? '';
+  }
 
   /** 与 SweetVideo 一致：先转简拼，再按中文区域规则进行自然排序。 */
   private compareNames(left: string, right: string): number {
@@ -317,8 +332,11 @@ export struct AudioBrowserPage {
   @Local importCurrent: number = 0;
   @Local importTotal: number = 0;
   @Local fabBottom: number = AppDimens.floating_content_bottom_inset;
+  @Local gridColumns: number = 2;
   @Local selectedTrackUris: string[] = [];
+  @Local trackTransition: AudioTrackTransition | null = null;
   @Param settingsVersion: number = 0;
+  @Param active: boolean = false;
   @Param searchMode: boolean = false;
   @Param searchQuery: string = '';
   /** 各视图独立 Scroller，供主页 HdsNavDestination 同时绑定滚动联动。 */
@@ -337,6 +355,9 @@ export struct AudioBrowserPage {
   @Param selectionActionType: string = '';
   /** 防止播放器首次初始化期间连续点击同一专辑，重复压入 AudioPlayer 页面。 */
   private audioPlayerOpening: boolean = false;
+  private trackTransitionSequence: number = 0;
+  private measuredTrackScroller: Scroller | null = null;
+  private locatedTrackUri: string = '';
   private removingTrack: boolean = false;
   private albumSheetArtistId: string = '';
   private pendingAlbumPlayback: AlbumPlaybackRequest | null = null;
@@ -348,7 +369,56 @@ export struct AudioBrowserPage {
   aboutToAppear(): void {
     // 从播放器返回后允许再次进入；成功 push 后则一直保持锁定到页面重新显示。
     this.audioPlayerOpening = false;
+    PlaybackService.addListener(this.vm);
+    this.vm.onQueueChanged();
     this.vm.load();
+  }
+
+  aboutToDisappear(): void {
+    PlaybackService.removeListener(this.vm);
+  }
+
+  @Monitor('vm.playingTrackUri')
+  onPlayingTrackChange(): void {
+    if (this.locatedTrackUri !== this.vm.playingTrackUri) {
+      this.locatedTrackUri = '';
+    }
+    this.followPlayingTrack();
+  }
+
+  @Monitor('active', 'vm.tabIndex', 'vm.tracks', 'vm.loading', 'selectedTrackUris')
+  followPlayingTrack(): void {
+    if (!this.active || this.trackTransition !== null || this.vm.tabIndex !== TRACKS_TAB ||
+      this.vm.loading || this.hasTrackSelection()) {
+      return;
+    }
+    const scroller = this.vm.displayAsList ? this.trackListScroller : this.trackGridScroller;
+    const uri = this.vm.playingTrackUri;
+    if (this.measuredTrackScroller !== scroller || uri.length === 0 || uri === this.locatedTrackUri) {
+      return;
+    }
+    const index = this.vm.tracks.findIndex((track: Track) => track.uri === uri);
+    if (index >= 0) {
+      this.locatedTrackUri = uri;
+      scroller.scrollToIndex(index, false, ScrollAlign.CENTER);
+    }
+  }
+
+  private onTrackViewSizeChange(scroller: Scroller, size: SizeOptions): void {
+    if (Number(size.height) <= 0) {
+      return;
+    }
+    if (this.measuredTrackScroller !== scroller) {
+      this.measuredTrackScroller = scroller;
+      this.locatedTrackUri = '';
+    }
+    this.followPlayingTrack();
+  }
+
+  private onTrackViewDetach(scroller: Scroller): void {
+    if (this.measuredTrackScroller === scroller) {
+      this.measuredTrackScroller = null;
+    }
   }
 
   @Monitor('settingsVersion')
@@ -476,6 +546,10 @@ export struct AudioBrowserPage {
     if (this.vm.tabIndex === TRACKS_TAB && this.hasTrackSelection()) {
       this.toggleTrackSelection(track.uri);
     } else {
+      if (this.vm.tabIndex === TRACKS_TAB && !this.audioPlayerOpening) {
+        // 点开的曲目已在屏幕上，保留共享转场的列表位置。
+        this.locatedTrackUri = track.uri;
+      }
       this.playTrack(track, queue, AudioPlayerRoute.trackPrefix(scope, track.uri));
     }
   }
@@ -558,6 +632,14 @@ export struct AudioBrowserPage {
     return this.artistHeaderId(audioTagKey(card.tracks[0]?.artistName ?? ''));
   }
 
+  private trackSharedId(scope: string, uri: string, element: string): string {
+    const transition = this.trackTransition;
+    if (transition !== null && transition.trackPrefix === AudioPlayerRoute.trackPrefix(scope, uri)) {
+      return `${transition.sharedPrefix}-${element}`;
+    }
+    return '';
+  }
+
   playAll(tracks: Track[]): void {
     if (tracks.length === 0) {
       return;
@@ -579,13 +661,25 @@ export struct AudioBrowserPage {
     if (sourcePrefix.length > 0 || artistSourceId.length > 0) {
       const route: AudioPlayerRoute = new AudioPlayerRoute();
       route.fromMiniPlayer = false;
-      route.sourcePrefix = sourcePrefix;
+      if (sourcePrefix.length > 0) {
+        const transition = new AudioTrackTransition(sourcePrefix, ++this.trackTransitionSequence);
+        this.trackTransition = transition;
+        route.sourcePrefix = transition.sharedPrefix;
+        route.releaseSource = () => {
+          if (this.trackTransition === transition) {
+            this.trackTransition = null;
+            this.followPlayingTrack();
+          }
+        };
+      }
       route.artistSourceId = artistSourceId;
       route.uri = t.uri;
       route.title = t.title;
       route.artist = t.artistName;
       route.artworkPath = t.artworkPath;
-      NavController.openAudioPlayer(this.getUIContext(), route);
+      if (!NavController.openAudioPlayer(this.getUIContext(), route)) {
+        route.releaseSource?.();
+      }
     } else {
       NavController.push('AudioPlayer');
     }
@@ -752,6 +846,10 @@ export struct AudioBrowserPage {
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const h: number = Number(newArea.height);
       this.fabBottom = Math.max(16, Math.min(AppDimens.floating_content_bottom_inset, h - 64));
+      const width: number = Number(newArea.width);
+      if (width > 0) {
+        this.gridColumns = AppDimens.mediaGridColumns(width);
+      }
     })
     .backgroundColor($r('app.color.background_default'))
     .bindSheet($$this.showSheet, this.albumSheet(), {
@@ -810,7 +908,7 @@ export struct AudioBrowserPage {
                   }
                 }).key((card: AlbumCard) => card.key)
               }
-              .columnsTemplate('1fr 1fr')
+              .columnsTemplate(AppDimens.mediaGridTemplate(this.gridColumns))
               .columnsGap(10)
               .rowsGap(10)
               .padding({ left: 12, right: 12, top: 8, bottom: 8 })
@@ -995,7 +1093,7 @@ export struct AudioBrowserPage {
         }
       }).key((card: AlbumCard) => card.key).virtualScroll()
     }
-    .columnsTemplate('1fr 1fr')
+    .columnsTemplate(AppDimens.mediaGridTemplate(this.gridColumns))
     .columnsGap(8)
     .rowsGap(12)
     .padding({ left: 8, right: 8, top: 8 })
@@ -1023,6 +1121,8 @@ export struct AudioBrowserPage {
     })
     .contentEndOffset(AppDimens.floating_content_bottom_inset)
     .alignListItem(ListItemAlign.Start).width('100%').height('100%')
+    .onSizeChange((_oldSize: SizeOptions, size: SizeOptions) => this.onTrackViewSizeChange(this.trackListScroller, size))
+    .onDetach(() => this.onTrackViewDetach(this.trackListScroller))
   }
 
   @Builder
@@ -1036,11 +1136,13 @@ export struct AudioBrowserPage {
         }
       }).key((track: Track) => track.uri).virtualScroll()
     }
-    .lanes(2, 8)
+    .lanes(this.gridColumns, 8)
     .padding({ left: 8, right: 8, top: 8 })
     .contentEndOffset(AppDimens.floating_content_bottom_inset)
     .width('100%')
     .height('100%')
+    .onSizeChange((_oldSize: SizeOptions, size: SizeOptions) => this.onTrackViewSizeChange(this.trackGridScroller, size))
+    .onDetach(() => this.onTrackViewDetach(this.trackGridScroller))
   }
 
   @Builder
@@ -1068,7 +1170,7 @@ export struct AudioBrowserPage {
         .aspectRatio(1)
         .objectFit(ImageFit.Cover)
         .borderRadius(8)
-        .geometryTransition(`${AudioPlayerRoute.trackPrefix('grid', row.item.uri)}-cover`, { follow: true })
+        .geometryTransition(this.trackSharedId('grid', row.item.uri, 'cover'), { follow: true })
         .transition(TransitionEffect.OPACITY)
       Text(row.item.title)
         .fontSize(14)
@@ -1077,14 +1179,14 @@ export struct AudioBrowserPage {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .margin({ top: 6 })
-        .geometryTransition(`${AudioPlayerRoute.trackPrefix('grid', row.item.uri)}-title`, { follow: true })
+        .geometryTransition(this.trackSharedId('grid', row.item.uri, 'title'), { follow: true })
         .transition(TransitionEffect.OPACITY)
       Text(row.item.artistName.length > 0 ? row.item.artistName : '未知艺术家')
         .fontSize(12)
         .fontColor($r('app.color.list_subtitle'))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .geometryTransition(`${AudioPlayerRoute.trackPrefix('grid', row.item.uri)}-artist`, { follow: true })
+        .geometryTransition(this.trackSharedId('grid', row.item.uri, 'artist'), { follow: true })
         .transition(TransitionEffect.OPACITY)
     }
     .width('100%')
@@ -1196,7 +1298,7 @@ export struct AudioBrowserPage {
       }).key((_: Track[], index: number) =>
       `genre_grid_${this.vm.renderVersion}_${this.vm.genreNames[index]}`).virtualScroll()
     }
-    .columnsTemplate('1fr 1fr')
+    .columnsTemplate(AppDimens.mediaGridTemplate(this.gridColumns))
     .columnsGap(8)
     .rowsGap(12)
     .padding({ left: 8, right: 8, top: 8 })
@@ -1274,7 +1376,7 @@ export struct AudioBrowserPage {
         .objectFit(ImageFit.Cover)
         .borderRadius(4)
         .margin({ right: 12 })
-        .geometryTransition(`${AudioPlayerRoute.trackPrefix(scope(), row.item.uri)}-cover`, { follow: true })
+        .geometryTransition(this.trackSharedId(scope(), row.item.uri, 'cover'), { follow: true })
         .transition(TransitionEffect.OPACITY)
       Column() {
         Text(row.item.title)
@@ -1282,11 +1384,11 @@ export struct AudioBrowserPage {
           .fontColor($r('app.color.list_title'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .geometryTransition(`${AudioPlayerRoute.trackPrefix(scope(), row.item.uri)}-title`, { follow: true })
+          .geometryTransition(this.trackSharedId(scope(), row.item.uri, 'title'), { follow: true })
           .transition(TransitionEffect.OPACITY)
         if (row.item.artistName.length > 0) {
           Text(row.item.artistName).fontSize(13).fontColor($r('app.color.list_subtitle')).margin({ top: 2 })
-            .geometryTransition(`${AudioPlayerRoute.trackPrefix(scope(), row.item.uri)}-artist`, { follow: true })
+            .geometryTransition(this.trackSharedId(scope(), row.item.uri, 'artist'), { follow: true })
             .transition(TransitionEffect.OPACITY)
         } else {
           Text(this.fileNameFromUri(row.item.filePath))

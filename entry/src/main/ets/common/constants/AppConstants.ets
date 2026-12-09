@@ -72,6 +72,16 @@ export class AppDimens {
   /** 悬浮底栏 + MiniPlayer 的内容避让高度，供主页各可滚动区域统一使用。 */
   // 底栏上方 100vp + 悬浮播放器 64vp + 16vp 留白，避免新增歌手/歌词后挡住末项。
   static readonly floating_content_bottom_inset: number = 180;
+
+  /** 卡片网格从两列起，每 500vp 增加一列，最多五列。 */
+  static mediaGridColumns(width: number): number {
+    return Number.isFinite(width) && width > 0 ? Math.min(5, 2 + Math.floor(width / 500)) : 2;
+  }
+
+  static mediaGridTemplate(columns: number): string {
+    return '1fr '.repeat(columns).trim();
+  }
+
   static readonly navigation_margin: number = 0;
   static readonly player_peek_height: number = 72;
   static readonly audio_cover: number = 48;

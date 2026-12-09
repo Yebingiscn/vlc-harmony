@@ -1,6 +1,8 @@
 import { avSession } from '@kit.AVSessionKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppContext } from './AppContext';
+import { EmbeddedLyrics, LyricsDocument } from './EmbeddedLyrics';
+import { MediaSessionLyrics } from './MediaSessionLyrics';
 import { PlayState } from '../models/MediaModels';
 import { image } from '@kit.ImageKit';
 
@@ -39,13 +41,16 @@ export class MediaSessionManager {
   private static lastPlaybackState: PlayState = PlayState.IDLE;
   private static playbackUpdateInFlight: boolean = false;
   private static pendingPlaybackUpdate: PlaybackStateUpdate | null = null;
-  /** 最近一次上报的媒体信息,供时长就绪后补报 metadata.duration。 */
-  private static lastTitle: string = '';
-  private static lastArtist: string = '';
-  private static lastAlbum: string = '';
-  private static lastArtworkPath: string = '';
+  private static metadata: avSession.AVMetadata | null = null;
+  private static publishedMetadata: avSession.AVMetadata | null = null;
+  private static metadataDirty: boolean = false;
+  private static metadataWrite: Promise<void> | null = null;
+  private static artworkPath: string = '';
   private static artworkPixelMap: image.PixelMap | null = null;
   private static metadataVersion: number = 0;
+  private static lyrics: LyricsDocument | null = null;
+  private static lyricsPosition: number = -1;
+  private static lyricLineIndex: number = -1;
 
   static setCallbacks(cb: MediaSessionCallbacks | null): void {
     MediaSessionManager.callbacks = cb;
@@ -105,50 +110,155 @@ export class MediaSessionManager {
     return MediaSessionManager.session;
   }
 
-  /** 更新媒体信息(标题/艺术家)。 */
-  static async updateMetadata(title: string, artist: string = '', duration: number = 0,
-    artworkPath: string = '', album: string = ''): Promise<void> {
-    MediaSessionManager.lastTitle = title;
-    MediaSessionManager.lastArtist = artist;
-    MediaSessionManager.lastAlbum = album;
-    MediaSessionManager.lastArtworkPath = artworkPath;
-    const version: number = ++MediaSessionManager.metadataVersion;
-    const s: avSession.AVSession | null = MediaSessionManager.session ?? await MediaSessionManager.ensure();
-    if (s === null) {
-      return;
+  /** 切歌时先发布基础信息，歌词读取完成后再补报。 */
+  static updateMetadata(title: string, artist: string, duration: number, artworkPath: string,
+    album: string, lyricsUri: string): Promise<void> {
+    const metadata: avSession.AVMetadata = {
+      assetId: `vlc-media-${++MediaSessionManager.metadataVersion}`,
+      title: title,
+      artist: artist,
+      album: album,
+      duration: duration,
+      lyric: '',
+      singleLyricText: '',
+    };
+    MediaSessionManager.metadata = metadata;
+    MediaSessionManager.artworkPath = artworkPath;
+    MediaSessionManager.lyrics = null;
+    MediaSessionManager.lyricsPosition = 0;
+    MediaSessionManager.lyricLineIndex = -1;
+    if (lyricsUri.length > 0) {
+      void MediaSessionManager.loadLyrics(lyricsUri, metadata);
     }
+    return MediaSessionManager.queueMetadataWrite();
+  }
+
+  private static async loadLyrics(uri: string, metadata: avSession.AVMetadata): Promise<void> {
     try {
-      const nextImage: image.PixelMap | null = await MediaSessionManager.loadArtwork(artworkPath);
-      if (version !== MediaSessionManager.metadataVersion) {
-        nextImage?.release();
+      const document: LyricsDocument = await EmbeddedLyrics.load(uri);
+      if (metadata !== MediaSessionManager.metadata || !document.timed) {
         return;
       }
-      MediaSessionManager.releaseArtwork();
-      MediaSessionManager.artworkPixelMap = nextImage;
-      const metadata: avSession.AVMetadata = {
-        assetId: title.length > 0 ? title : 'vlc-media',
-        title: title,
-        artist: artist,
-        album: album,
-        duration: duration,
-      };
-      if (nextImage !== null) {
-        metadata.mediaImage = nextImage;
-      }
-      await s.setAVMetadata(metadata);
+      metadata.lyric = MediaSessionLyrics.toLrc(document);
+      MediaSessionManager.lyrics = document;
+      MediaSessionManager.updateLyricsPosition(MediaSessionManager.lyricsPosition);
+      void MediaSessionManager.queueMetadataWrite();
     } catch (e) {
-      hilog.warn(LOG_DOMAIN, LOG_TAG, '[VLC] AVSession setAVMetadata failed: %{public}s',
+      hilog.warn(LOG_DOMAIN, LOG_TAG, '[VLC] AVSession lyrics preparation failed: %{public}s',
         (e as Error).message ?? String(e));
     }
   }
 
-  /** 时长就绪/变化时补报 metadata(播控中心进度条依赖 metadata.duration)。 */
-  static async updateMetadataDuration(duration: number): Promise<void> {
-    if (MediaSessionManager.lastTitle.length === 0 && MediaSessionManager.lastArtist.length === 0) {
+  static updateLyricsPosition(position: number): void {
+    MediaSessionManager.lyricsPosition = position;
+    const metadata: avSession.AVMetadata | null = MediaSessionManager.metadata;
+    const lyrics: LyricsDocument | null = MediaSessionManager.lyrics;
+    if (metadata === null || lyrics === null) {
       return;
     }
-    await MediaSessionManager.updateMetadata(MediaSessionManager.lastTitle, MediaSessionManager.lastArtist, duration,
-      MediaSessionManager.lastArtworkPath, MediaSessionManager.lastAlbum);
+    const index: number = position < 0 ? -1 : EmbeddedLyrics.activeLine(lyrics, position);
+    if (index === MediaSessionManager.lyricLineIndex) {
+      return;
+    }
+    MediaSessionManager.lyricLineIndex = index;
+    const text: string = index < 0 ? '' : MediaSessionLyrics.singleLine(lyrics.lines[index].text);
+    if (text !== metadata.singleLyricText) {
+      metadata.singleLyricText = text;
+      void MediaSessionManager.queueMetadataWrite();
+    }
+  }
+
+  /** 播控中心进度条依赖 metadata.duration。 */
+  static updateMetadataDuration(duration: number): void {
+    const metadata: avSession.AVMetadata | null = MediaSessionManager.metadata;
+    if (metadata !== null && duration > 0 && metadata.duration !== duration) {
+      metadata.duration = duration;
+      void MediaSessionManager.queueMetadataWrite();
+    }
+  }
+
+  private static queueMetadataWrite(): Promise<void> {
+    MediaSessionManager.metadataDirty = true;
+    if (MediaSessionManager.metadataWrite === null) {
+      MediaSessionManager.metadataWrite = Promise.resolve().then(() => MediaSessionManager.flushMetadata());
+    }
+    return MediaSessionManager.metadataWrite;
+  }
+
+  /** 合并等待中的更新，后续歌词行只发送变化的字段。 */
+  private static async flushMetadata(): Promise<void> {
+    try {
+      while (MediaSessionManager.metadataDirty) {
+        MediaSessionManager.metadataDirty = false;
+        const current: avSession.AVMetadata | null = MediaSessionManager.metadata;
+        if (current === null) {
+          continue;
+        }
+        const s: avSession.AVSession | null = MediaSessionManager.session ?? await MediaSessionManager.ensure();
+        if (s === null || s !== MediaSessionManager.session || current !== MediaSessionManager.metadata) {
+          continue;
+        }
+        await MediaSessionManager.publishMetadata(s, current);
+      }
+    } finally {
+      MediaSessionManager.metadataWrite = null;
+    }
+  }
+
+  private static async publishMetadata(s: avSession.AVSession, current: avSession.AVMetadata): Promise<void> {
+    const previous: avSession.AVMetadata | null = MediaSessionManager.publishedMetadata;
+    const trackChanged: boolean = previous?.assetId !== current.assetId;
+    let nextImage: image.PixelMap | null = null;
+    try {
+      if (trackChanged) {
+        nextImage = await MediaSessionManager.loadArtwork(MediaSessionManager.artworkPath);
+        if (s !== MediaSessionManager.session || current !== MediaSessionManager.metadata) {
+          return;
+        }
+      }
+      const latest: avSession.AVMetadata = {
+        assetId: current.assetId,
+        duration: current.duration,
+        lyric: current.lyric,
+        singleLyricText: current.singleLyricText,
+      };
+      const update: avSession.AVMetadata = { assetId: current.assetId };
+      if (trackChanged) {
+        update.title = current.title;
+        update.artist = current.artist;
+        update.album = current.album;
+        if (nextImage !== null) {
+          update.mediaImage = nextImage;
+        }
+      }
+      if (trackChanged || latest.duration !== previous?.duration) {
+        update.duration = latest.duration;
+      }
+      if (trackChanged || latest.lyric !== previous?.lyric) {
+        update.lyric = latest.lyric;
+      }
+      if (trackChanged || latest.singleLyricText !== previous?.singleLyricText) {
+        update.singleLyricText = latest.singleLyricText;
+      }
+      if (!trackChanged && update.duration === undefined && update.lyric === undefined &&
+        update.singleLyricText === undefined) {
+        return;
+      }
+      await s.setAVMetadata(update);
+      if (s === MediaSessionManager.session) {
+        MediaSessionManager.publishedMetadata = latest;
+        if (trackChanged) {
+          MediaSessionManager.releaseArtwork();
+          MediaSessionManager.artworkPixelMap = nextImage;
+          nextImage = null;
+        }
+      }
+    } catch (e) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, '[VLC] AVSession setAVMetadata failed: %{public}s',
+        (e as Error).message ?? String(e));
+    } finally {
+      nextImage?.release();
+    }
   }
 
   /**
@@ -156,6 +266,9 @@ export class MediaSessionManager {
    * 自行推算进度；同时将并发请求合并为最后一次，避免 IPC 超时反过来干扰解码线程。
    */
   static async updatePlaybackState(state: PlayState, position: number, duration: number, speed: number): Promise<void> {
+    if (state === PlayState.STOPPED || state === PlayState.ERROR) {
+      MediaSessionManager.updateLyricsPosition(-1);
+    }
     const now: number = Date.now();
     const stateChanged: boolean = state !== MediaSessionManager.lastPlaybackState;
     if (!stateChanged && state === PlayState.PLAYING && now - MediaSessionManager.lastStateUpdate < 5000) {
@@ -210,7 +323,12 @@ export class MediaSessionManager {
     MediaSessionManager.playbackUpdateInFlight = false;
     MediaSessionManager.lastStateUpdate = 0;
     MediaSessionManager.lastPlaybackState = PlayState.IDLE;
-    MediaSessionManager.metadataVersion++;
+    MediaSessionManager.metadata = null;
+    MediaSessionManager.publishedMetadata = null;
+    MediaSessionManager.metadataDirty = false;
+    MediaSessionManager.lyrics = null;
+    MediaSessionManager.lyricsPosition = -1;
+    MediaSessionManager.lyricLineIndex = -1;
     MediaSessionManager.releaseArtwork();
     if (s === null) {
       return;

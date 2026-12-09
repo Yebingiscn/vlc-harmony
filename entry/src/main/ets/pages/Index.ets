@@ -44,6 +44,8 @@ import { HdsNavigation } from '@kit.UIDesignKit';
 @Entry
 @ComponentV2
 struct Index {
+  @Local viewportWidth: number = 0;
+  @Local viewportHeight: number = 0;
   private pathStack: NavPathStack = new NavPathStack();
 
   aboutToAppear(): void {
@@ -82,7 +84,9 @@ struct Index {
     } else if (name === RouteName.AudioPlayer) {
       AudioPlayerPage({
         fromMiniPlayer: param instanceof AudioPlayerRoute && param.fromMiniPlayer,
-        sourceRoute: param instanceof AudioPlayerRoute ? param : null
+        sourceRoute: param instanceof AudioPlayerRoute ? param : null,
+        viewportWidth: this.viewportWidth,
+        viewportHeight: this.viewportHeight,
       })
     } else if (name === RouteName.Info) {
       InfoPage({ param: param as object as InfoParam })
@@ -160,6 +164,14 @@ struct Index {
     .mode(NavigationMode.Stack)
     .hideTitleBar(true)
     .hideNavBar(true)
+    .onSizeChange((_oldSize: SizeOptions, size: SizeOptions) => {
+      const width: number = Number(size.width);
+      const height: number = Number(size.height);
+      if (width > 0 && height > 0) {
+        this.viewportWidth = width;
+        this.viewportHeight = height;
+      }
+    })
     .id('app_navigation')
   }
 }

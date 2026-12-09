@@ -1839,6 +1839,9 @@ export class PlaybackService {
   }
 
   private emitTime(): void {
+    if (this.state === PlayState.PLAYING || this.state === PlayState.PAUSED || this.state === PlayState.PREPARED) {
+      MediaSessionManager.updateLyricsPosition(this.position);
+    }
     for (const l of this.listeners) {
       if (l.onTimeUpdate) {
         l.onTimeUpdate(this.position, this.duration);
@@ -2012,12 +2015,15 @@ export class PlaybackService {
     this.pendingResumeMs = Math.max(0, resumeMs);
     this.lastResumeSave = Date.now();
     this.lastTimeEmit = 0;
+    const artwork: string = item.artworkPath.length > 0 ? item.artworkPath : item.artworkUrl;
+    const lyricsUri: string = item.type === 1 || this.playAsAudio ? item.uri : '';
+    const metadataWrite: Promise<void> = MediaSessionManager.updateMetadata(item.title, item.artistName, this.duration,
+      artwork, item.albumName, lyricsUri);
     this.player.play();
     this.state = PlayState.PREPARED;
     this.emitState();
-    const artwork: string = item.artworkPath.length > 0 ? item.artworkPath : item.artworkUrl;
     // metadata 先于播放状态写入，保证播控中心第一次出现时就带完整曲目信息和封面。
-    await MediaSessionManager.updateMetadata(item.title, item.artistName, this.duration, artwork, item.albumName);
+    await metadataWrite;
     await MediaSessionManager.updatePlaybackState(this.state, this.position, this.duration, this.speed);
   }
 

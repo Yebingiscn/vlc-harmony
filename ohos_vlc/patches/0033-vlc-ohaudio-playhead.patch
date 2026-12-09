@@ -1,0 +1,278 @@
+diff --git a/modules/audio_output/audiounit_ohos.c b/modules/audio_output/audiounit_ohos.c
+index d1a7c0a..1bd2141 100644
+--- a/modules/audio_output/audiounit_ohos.c
++++ b/modules/audio_output/audiounit_ohos.c
+@@ -47,6 +47,8 @@ static void Close(vlc_object_t *);
+ #define AUDIO_RING_CAPACITY          (16u * 1024u * 1024u)
+ #define AUDIO_MAX_QUEUE_MS           250
+ #define AUDIO_QUEUE_WAIT_MS          100
++#define AUDIO_CLOCK_POLL_MS          40
++#define AUDIO_CLOCK_STALE_MS         250
+ #define RENDERER_STALL_TIMEOUT       2000000  /* Stall timeout in microseconds (2s) */
+ 
+ vlc_module_begin()
+@@ -69,6 +71,13 @@ typedef struct {
+     size_t total_size;
+     size_t bytes_per_second;
+     vlc_tick_t submitted_until;
++    uint64_t submitted_bytes;
++    uint64_t clock_epoch;
++    uint64_t clock_position;
++    vlc_tick_t clock_timestamp;
++    vlc_tick_t clock_reset_at;
++    vlc_tick_t clock_wait_until;
++    bool clock_sampling;
+ } audio_queue_t;
+ 
+ // delay statistics structure
+@@ -95,6 +104,7 @@ struct aout_sys_t {
+     // OpenHarmony Audio Renderer handle
+     OH_AudioRenderer *p_renderer;
+     OH_AudioStreamBuilder *builder;
++    vlc_timer_t clock_timer;
+     // audio data queue
+     audio_queue_t queue;
+ 
+@@ -133,6 +143,115 @@ struct aout_sys_t {
+ 
+ static vlc_tick_t vlc_tick_from_samples(uint64_t samples, uint32_t sample_rate);
+ 
++static void SampleRendererClock(void *opaque)
++{
++    audio_output_t *aout = opaque;
++    aout_sys_t *sys = aout->sys;
++    audio_queue_t *queue = &sys->queue;
++    vlc_mutex_lock(&queue->lock);
++    const uint64_t epoch = queue->clock_epoch;
++    const bool sampling = queue->clock_sampling;
++    vlc_mutex_unlock(&queue->lock);
++    if (!sampling)
++        return;
++
++    int64_t position = 0;
++    int64_t timestamp_ns = 0;
++    /* The system call can block, so it runs on the timer, outside both audio locks. */
++    if (OH_AudioRenderer_GetAudioTimestampInfo(sys->p_renderer, &position,
++            &timestamp_ns) != AUDIOSTREAM_SUCCESS || position <= 0 || timestamp_ns <= 0)
++        return;
++
++    const vlc_tick_t timestamp = timestamp_ns / 1000;
++    const vlc_tick_t now = mdate();
++    if (timestamp > now || now - timestamp > VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS))
++        return;
++
++    vlc_tick_t recovery = -1;
++    vlc_mutex_lock(&queue->lock);
++    const size_t frame_bytes = sys->sample_rate ? queue->bytes_per_second / sys->sample_rate : 0;
++    if (queue->clock_sampling && epoch == queue->clock_epoch && frame_bytes > 0 &&
++        timestamp >= queue->clock_reset_at && timestamp >= queue->clock_timestamp &&
++        (uint64_t)position <= queue->submitted_bytes / frame_bytes) {
++        /* The device can reset its playhead when the output route changes. */
++        if ((uint64_t)position < queue->clock_position)
++            queue->submitted_bytes = (uint64_t)position * frame_bytes;
++        queue->clock_position = position;
++        queue->clock_timestamp = timestamp;
++        if (queue->clock_wait_until > 0) {
++            recovery = now - queue->clock_reset_at;
++            queue->clock_wait_until = 0;
++        }
++    }
++    vlc_mutex_unlock(&queue->lock);
++    if (recovery >= 0)
++        msg_Dbg(aout, "OHAudio playhead ready %" PRId64 " ms after flush", recovery / 1000);
++}
++
++static void SetRendererClockRunning(aout_sys_t *sys, bool running)
++{
++    if (!sys->clock_timer)
++        return;
++
++    audio_queue_t *queue = &sys->queue;
++    vlc_mutex_lock(&queue->lock);
++    queue->clock_epoch++;
++    queue->clock_sampling = running;
++    queue->clock_timestamp = 0;
++    queue->clock_reset_at = mdate();
++    vlc_mutex_unlock(&queue->lock);
++    vlc_timer_schedule(sys->clock_timer, false, running ? 1 : 0,
++                       VLC_TICK_FROM_MS(AUDIO_CLOCK_POLL_MS));
++}
++
++static void ResetRendererClock(aout_sys_t *sys, bool after_flush)
++{
++    audio_queue_t *queue = &sys->queue;
++    vlc_mutex_lock(&queue->lock);
++    queue->clock_epoch++;
++    queue->clock_timestamp = 0;
++    queue->clock_position = 0;
++    queue->submitted_bytes = 0;
++    queue->submitted_until = 0;
++    queue->clock_reset_at = mdate();
++    queue->clock_wait_until = after_flush && sys->clock_timer
++        ? queue->clock_reset_at + VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS) : 0;
++    vlc_mutex_unlock(&queue->lock);
++}
++
++static void StartRendererClock(audio_output_t *aout)
++{
++    aout_sys_t *sys = aout->sys;
++    if (vlc_timer_create(&sys->clock_timer, SampleRendererClock, aout) == 0)
++        SetRendererClockRunning(sys, true);
++}
++
++static void StopRendererClock(aout_sys_t *sys)
++{
++    if (!sys->clock_timer)
++        return;
++    vlc_timer_destroy(sys->clock_timer);
++    sys->clock_timer = NULL;
++}
++
++static bool RendererClockDelay(const audio_queue_t *queue, unsigned rate,
++                               vlc_tick_t now, vlc_tick_t *delay)
++{
++    const size_t frame_bytes = rate ? queue->bytes_per_second / rate : 0;
++    if (frame_bytes == 0 || queue->clock_timestamp == 0 || now < queue->clock_timestamp ||
++        now - queue->clock_timestamp > VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS))
++        return false;
++
++    const uint64_t submitted = queue->submitted_bytes / frame_bytes;
++    if (submitted < queue->clock_position || submitted - queue->clock_position > rate)
++        return false;
++
++    const uint64_t pending = submitted - queue->clock_position;
++    const uint64_t elapsed_frames = (uint64_t)(now - queue->clock_timestamp) * rate / CLOCK_FREQ;
++    *delay = vlc_tick_from_samples(pending - __MIN(pending, elapsed_frames), rate);
++    return true;
++}
++
+ static void ResetEffects(audio_output_t *aout)
+ {
+     aout_sys_t *s = aout->sys;
+@@ -326,6 +445,7 @@ static size_t audio_queue_drain(audio_queue_t *queue, uint8_t *output, size_t re
+     }
+     queue->read_pos = (queue->read_pos + copied) % queue->capacity;
+     queue->total_size -= copied;
++    queue->submitted_bytes += copied;
+     if (copied > 0 && queue->bytes_per_second > 0)
+         queue->submitted_until = mdate() +
+             (vlc_tick_t)copied * CLOCK_FREQ / queue->bytes_per_second;
+@@ -423,6 +543,7 @@ static int RestartRenderer(audio_output_t *p_aout)
+ 
+     msg_Info(p_aout, "Restarting audio renderer after background recovery");
+ 
++    StopRendererClock(p_sys);
+     if (p_sys->p_renderer) {
+         OH_AudioRenderer_Stop(p_sys->p_renderer);
+         OH_AudioRenderer_Release(p_sys->p_renderer);
+@@ -462,6 +583,7 @@ static int RestartRenderer(audio_output_t *p_aout)
+         return VLC_EGENERIC;
+     }
+ 
++    ResetRendererClock(p_sys, false);
+     result = OH_AudioRenderer_Start(p_sys->p_renderer);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Restart: failed to start renderer: %d", result);
+@@ -476,6 +598,7 @@ static int RestartRenderer(audio_output_t *p_aout)
+     p_sys->is_initialized = true;
+     p_sys->last_write_time = 0;
+     p_sys->flushed_since_play = false;
++    StartRendererClock(p_aout);
+     p_aout->volume_set(p_aout, p_sys->volume);
+     if (p_sys->mute)
+         p_aout->mute_set(p_aout, true);
+@@ -489,6 +612,7 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+     msg_Info(p_aout, "Starting OpenHarmony audio output");
+     aout_sys_t *p_sys = p_aout->sys;
+ 
++    StopRendererClock(p_sys);
+     // Clearing the resources
+     if (p_sys->p_renderer) {
+         OH_AudioRenderer_Stop(p_sys->p_renderer);
+@@ -563,6 +687,7 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+     }
+ 
+     // Start the Renderer
++    ResetRendererClock(p_sys, false);
+     result = OH_AudioRenderer_Start(p_sys->p_renderer);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Failed to start audio renderer: %d", result);
+@@ -590,6 +715,7 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+     p_sys->queue.submitted_until = 0;
+     vlc_mutex_unlock(&p_sys->queue.lock);
+ 
++    StartRendererClock(p_aout);
+     p_aout->volume_set(p_aout, p_sys->volume);
+     if (p_sys->mute)
+         p_aout->mute_set(p_aout, true);
+@@ -647,6 +773,7 @@ static void Stop(audio_output_t *p_aout)
+         return;
+     }
+ 
++    StopRendererClock(p_sys);
+     p_sys->is_playing = false;
+     audio_queue_clear(&p_sys->queue);
+     ResetEffects(p_aout);
+@@ -723,6 +850,7 @@ static void Pause(audio_output_t *p_aout, bool b_paused, vlc_tick_t i_date)
+     }
+ 
+     if (b_paused && p_sys->is_playing) {
++        SetRendererClockRunning(p_sys, false);
+         OH_AudioRenderer_Pause(p_sys->p_renderer);
+         p_sys->is_playing = false;
+         p_sys->last_write_time = 0;
+@@ -730,6 +858,7 @@ static void Pause(audio_output_t *p_aout, bool b_paused, vlc_tick_t i_date)
+     } else if (!b_paused && !p_sys->is_playing) {
+         OH_AudioRenderer_Start(p_sys->p_renderer);
+         p_sys->is_playing = true;
++        SetRendererClockRunning(p_sys, true);
+         msg_Dbg(p_aout, "Audio resumed");
+     }
+ }
+@@ -767,8 +896,10 @@ static void Flush(audio_output_t *p_aout, bool wait)
+     /* VLC can request repeated flushes while discarding stale timestamps.
+      * With no intervening Play there is no new audio to flush. */
+     if (p_sys->p_renderer && !p_sys->flushed_since_play) {
+-        if (OH_AudioRenderer_Flush(p_sys->p_renderer) == AUDIOSTREAM_SUCCESS)
++        if (OH_AudioRenderer_Flush(p_sys->p_renderer) == AUDIOSTREAM_SUCCESS) {
+             p_sys->flushed_since_play = true;
++            ResetRendererClock(p_sys, true);
++        }
+     }
+ }
+ 
+@@ -876,16 +1007,26 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+         return VLC_SUCCESS;
+     }
+ 
+-    // Calculate each delay component
+-    vlc_tick_t hardware_delay = p_sys->estimated_hardware_latency;
+-    vlc_mutex_lock(&p_sys->queue.lock);
++    vlc_tick_t hardware_delay;
++    audio_queue_t *queue = &p_sys->queue;
++    vlc_mutex_lock(&queue->lock);
+     /* Sample queued and submitted bytes atomically: the callback transfers
+      * bytes between these two states under the same lock. */
+-    vlc_tick_t queue_delay = p_sys->queue.bytes_per_second > 0
+-        ? (vlc_tick_t)(p_sys->queue.total_size + ohos_effects_pending(p_sys->suite)) * CLOCK_FREQ /
+-          p_sys->queue.bytes_per_second : 0;
+-    hardware_delay += __MAX(p_sys->queue.submitted_until - mdate(), 0);
+-    vlc_mutex_unlock(&p_sys->queue.lock);
++    vlc_tick_t queue_delay = queue->bytes_per_second > 0
++        ? (vlc_tick_t)(queue->total_size + ohos_effects_pending(p_sys->suite)) * CLOCK_FREQ /
++          queue->bytes_per_second : 0;
++    const vlc_tick_t now = mdate();
++    const bool clock_valid = RendererClockDelay(queue, p_sys->sample_rate, now, &hardware_delay);
++    const bool clock_restarting = !clock_valid && now < queue->clock_wait_until;
++    if (!clock_valid)
++        hardware_delay = p_sys->estimated_hardware_latency + __MAX(queue->submitted_until - now, 0);
++    vlc_mutex_unlock(&queue->lock);
++    /* Flush resets the device playhead. A stale estimate during re-priming
++     * can make the core insert synchronization silence. */
++    if (clock_restarting) {
++        *delay = 0;
++        return VLC_EGENERIC;
++    }
+ 
+     // total delay
+     vlc_tick_t total_delay = queue_delay + hardware_delay;

@@ -122,6 +122,7 @@ export struct PlaylistsPage {
   @Local sheetMode: SheetMode = 'none';
   @Local showSheet: boolean = false;
   @Local fabBottom: number = AppDimens.floating_content_bottom_inset;
+  @Local gridColumns: number = 2;
   @Local ctxCard: PlaylistCard | null = null;
   @Param searchMode: boolean = false;
   @Param searchQuery: string = '';
@@ -312,7 +313,7 @@ export struct PlaylistsPage {
                 }
               }).key((card: PlaylistCard) => `pl${card.id}`).virtualScroll()
             }
-            .columnsTemplate('1fr 1fr')
+            .columnsTemplate(AppDimens.mediaGridTemplate(this.gridColumns))
             .columnsGap(10)
             .rowsGap(12)
             .padding({
@@ -344,6 +345,7 @@ export struct PlaylistsPage {
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const h: number = Number(newArea.height);
       this.fabBottom = Math.max(16, Math.min(AppDimens.floating_content_bottom_inset, h - 64));
+      this.gridColumns = AppDimens.mediaGridColumns(Number(newArea.width));
     })
     .backgroundColor($r('app.color.background_default'))
     // 唯一的 bindSheet,内部按 sheetMode 切换内容

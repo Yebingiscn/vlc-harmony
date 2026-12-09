@@ -1,5 +1,6 @@
 import { SecondaryParam } from '../models/MediaModels';
 import { curves, UIContext } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LyricsDocument } from './EmbeddedLyrics';
 
 export class AudioPlayerRoute {
@@ -12,6 +13,7 @@ export class AudioPlayerRoute {
   artist: string = '';
   artworkPath: string = '';
   lyrics: LyricsDocument | null = null;
+  releaseSource?: () => void;
 
   static trackPrefix(scope: string, uri: string): string {
     return `audio-track:${encodeURIComponent(scope)}:${encodeURIComponent(uri)}`;
@@ -62,19 +64,25 @@ export class NavController {
     if (stack === null || stack.getAllPathName().includes('AudioPlayer')) {
       return false;
     }
+    hilog.info(0x0001, 'AudioTransition', 'open source=%{public}s',
+      route.fromMiniPlayer ? 'mini' : (route.sourcePrefix.length > 0 ? 'track' : 'artist'));
     context.animateTo({ curve: curves.interpolatingSpring(0, 1, 342, 38), onFinish: onFinish }, () => {
       stack.pushPathByName('AudioPlayer', route, false);
     });
     return true;
   }
 
-  static closeAudioPlayer(context: UIContext, shared: boolean): void {
+  static closeAudioPlayer(context: UIContext, shared: boolean, releaseSource?: () => void): void {
     const names: string[] = NavController.stack?.getAllPathName() ?? [];
     if (names[names.length - 1] !== 'AudioPlayer') { return; }
+    hilog.info(0x0001, 'AudioTransition', 'close shared=%{public}s', String(shared));
     if (shared) {
-      context.animateTo({ curve: curves.interpolatingSpring(0, 1, 342, 38) }, () => NavController.stack?.pop(false));
+      context.animateTo({ curve: curves.interpolatingSpring(0, 1, 342, 38), onFinish: releaseSource }, () => {
+        NavController.stack?.pop(false);
+      });
     } else {
       NavController.pop();
+      releaseSource?.();
     }
   }
 
