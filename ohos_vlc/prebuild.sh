@@ -135,9 +135,44 @@ function prepare_lycium()
     return $ret
 }
 
+# Lycium reuses local archives and checks SHA512SUM again before unpacking.
+# Check early so a mirror outage cannot waste a full dependency build.
+function fetch_a52dec()
+(
+    cd "$LYCIUM_COMMUNITY_DIR/a52dec" || return 1
+    local archive=a52dec-0.8.0.tar.gz
+    local mirror expected
+    expected=$(awk -v name="$archive" '$2 == name { print $1 }' SHA512SUM) || return 1
+    if [[ ! $expected =~ ^[[:xdigit:]]{128}$ ]]; then
+        echo "ERROR: no pinned checksum for $archive" >&2
+        return 1
+    fi
+    if [[ -s "$archive" ]] && sha512sum --check --status SHA512SUM; then
+        return 0
+    fi
+    local tmp
+    tmp=$(mktemp "$archive.XXXXXX") || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    for mirror in \
+        https://distfiles.macports.org/a52dec \
+        https://distfiles.adelielinux.org/source/a52dec
+    do
+        echo "Fetching $archive from $mirror"
+        if curl -fsSL --retry 2 --retry-all-errors --connect-timeout 10 --max-time 60 \
+            "$mirror/$archive" -o "$tmp" &&
+            printf '%s  %s\n' "$expected" "$tmp" | sha512sum --check --status
+        then
+            mv -f -- "$tmp" "$archive" || return 1
+            return 0
+        fi
+        echo "WARNING: download or checksum failed for $mirror/$archive" >&2
+    done
+    echo "ERROR: no verified source available for $archive" >&2
+    return 1
+)
+
 function configure_lycium_build()
 {
-    local a52_recipe="$LYCIUM_COMMUNITY_DIR/a52dec/HPKBUILD"
     local fribidi_recipe="$LYCIUM_THIRDPARTY_DIR/fribidi/HPKBUILD"
     local openssl_recipe="$LYCIUM_COMMUNITY_DIR/openssl_3.4.3/HPKBUILD"
     local zlib_recipe="$LYCIUM_THIRDPARTY_DIR/zlib/HPKBUILD"
@@ -154,19 +189,7 @@ function configure_lycium_build()
         fi
     done < <(find "$LYCIUM_THIRDPARTY_DIR" "$LYCIUM_COMMUNITY_DIR" -type f -name HPKBUILD -print0)
 
-    # The original Adelie mirror is unavailable and GStreamer's mirror can
-    # intermittently return 503. MIT's MacPorts mirror contains the exact same
-    # archive and still matches Lycium's committed SHA-512.
-    sed -i \
-        's#https://distfiles.adelielinux.org/source/$pkgname/#https://mirrors.mit.edu/macports/distfiles/a52dec/#' \
-        "$a52_recipe"
-    if ! grep -Fq \
-        'source="https://mirrors.mit.edu/macports/distfiles/a52dec/$pkgname-$pkgver.tar.gz"' \
-        "$a52_recipe"
-    then
-        echo "ERROR: patch a52dec download source failed!!!"
-        return 1
-    fi
+    fetch_a52dec || return 1
 
     # Keep the Lycium package names while replacing the source versions.
     cp -f "$ROOT_DIR/recipes/openssl-3.5.9.HPKBUILD" "$openssl_recipe" || return 1
