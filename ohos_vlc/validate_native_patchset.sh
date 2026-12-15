@@ -113,6 +113,7 @@ git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0032-vlc-ohaudiosuite-effects.pa
 git -C "$WORK_DIR/vlc" apply --check "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch"
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch"
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0034-vlc-av3a-vivid.patch"
+git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0035-vlc-ohaudio-resume-clock.patch"
 cp "$ROOT_DIR/audio/ohos_audio_effects.c" "$ROOT_DIR/audio/ohos_audio_effects.h" "$WORK_DIR/vlc/modules/audio_output/"
 grep -Fq 'libvlc_media_player_set_ohos_audio_effect' "$WORK_DIR/vlc/lib/libvlc.sym"
 grep -Fxq 'libvlc_media_player_get_ohos_audio_effect_max_preset' "$WORK_DIR/vlc/lib/libvlc.sym"
@@ -324,6 +325,7 @@ grep -q 'libvlc_media_player_set_ohos_video_vrr_allowed' "$WORK_DIR/vlc/lib/libv
 grep -q 'ohcodec-video-vrr-allowed' "$WORK_DIR/vlc/modules/codec/avcodec/video.c"
 
 node "$ROOT_DIR/test_codec_policy.cjs" "$WORK_DIR/ffmpeg" clang "$WORK_DIR/policy-test"
+node "$ROOT_DIR/test_audio_resume.cjs" "$WORK_DIR/vlc" clang "$WORK_DIR/resume-test"
 node "$ROOT_DIR/test_audio_vivid.cjs" "$WORK_DIR/vlc" clang "$WORK_DIR/vivid-test"
 node "$ROOT_DIR/test_audio_effects.cjs" clang "$WORK_DIR/audio-effects-test"
 

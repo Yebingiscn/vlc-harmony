@@ -1,0 +1,99 @@
+diff --git a/modules/audio_output/audiounit_ohos.c b/modules/audio_output/audiounit_ohos.c
+index 779883c..da20c21 100644
+--- a/modules/audio_output/audiounit_ohos.c
++++ b/modules/audio_output/audiounit_ohos.c
+@@ -177,7 +177,13 @@ static void SampleRendererClock(void *opaque)
+     vlc_tick_t recovery = -1;
+     vlc_mutex_lock(&queue->lock);
+     const size_t frame_bytes = sys->sample_rate ? queue->bytes_per_second / sys->sample_rate : 0;
+-    if (queue->clock_sampling && epoch == queue->clock_epoch && frame_bytes > 0 &&
++    /* A fresh query can still describe the paused playhead. Do not extrapolate
++     * from a stationary position or rebase submitted audio on a transient
++     * regression. Genuine route resets are accepted after the grace period. */
++    const bool awaiting_progress = now < queue->clock_wait_until &&
++                                   (uint64_t)position <= queue->clock_position;
++    if (!awaiting_progress && queue->clock_sampling &&
++        epoch == queue->clock_epoch && frame_bytes > 0 &&
+         timestamp >= queue->clock_reset_at && timestamp >= queue->clock_timestamp &&
+         (uint64_t)position <= queue->submitted_bytes / frame_bytes) {
+         /* The device can reset its playhead when the output route changes. */
+@@ -192,10 +198,12 @@ static void SampleRendererClock(void *opaque)
+     }
+     vlc_mutex_unlock(&queue->lock);
+     if (recovery >= 0)
+-        msg_Dbg(aout, "OHAudio playhead ready %" PRId64 " ms after flush", recovery / 1000);
++        msg_Dbg(aout, "OHAudio playhead ready %" PRId64 " ms after flush or resume", recovery / 1000);
+ }
+ 
+-static void SetRendererClockRunning(aout_sys_t *sys, bool running)
++enum clock_transition { CLOCK_INITIAL_START, CLOCK_PAUSE, CLOCK_RESUME };
++
++static void SetRendererClockRunning(aout_sys_t *sys, enum clock_transition transition)
+ {
+     if (!sys->clock_timer)
+         return;
+@@ -203,9 +211,14 @@ static void SetRendererClockRunning(aout_sys_t *sys, bool running)
+     audio_queue_t *queue = &sys->queue;
+     vlc_mutex_lock(&queue->lock);
+     queue->clock_epoch++;
++    const bool running = transition != CLOCK_PAUSE;
+     queue->clock_sampling = running;
+     queue->clock_timestamp = 0;
+     queue->clock_reset_at = mdate();
++    /* Preserve queued and submitted frames across pause. Only suppress drift
++     * correction until the first new playhead sample, never block playback. */
++    queue->clock_wait_until = transition == CLOCK_RESUME
++        ? queue->clock_reset_at + VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS) : 0;
+     vlc_mutex_unlock(&queue->lock);
+     vlc_timer_schedule(sys->clock_timer, false, running ? 1 : 0,
+                        VLC_TICK_FROM_MS(AUDIO_CLOCK_POLL_MS));
+@@ -230,7 +243,7 @@ static void StartRendererClock(audio_output_t *aout)
+ {
+     aout_sys_t *sys = aout->sys;
+     if (vlc_timer_create(&sys->clock_timer, SampleRendererClock, aout) == 0)
+-        SetRendererClockRunning(sys, true);
++        SetRendererClockRunning(sys, CLOCK_INITIAL_START);
+ }
+ 
+ static void StopRendererClock(aout_sys_t *sys)
+@@ -1013,15 +1026,25 @@ static void Pause(audio_output_t *p_aout, bool b_paused, vlc_tick_t i_date)
+     }
+ 
+     if (b_paused && p_sys->is_playing) {
+-        SetRendererClockRunning(p_sys, false);
+-        OH_AudioRenderer_Pause(p_sys->p_renderer);
++        SetRendererClockRunning(p_sys, CLOCK_PAUSE);
++        OH_AudioStream_Result err = OH_AudioRenderer_Pause(p_sys->p_renderer);
++        if (err != AUDIOSTREAM_SUCCESS) {
++            msg_Warn(p_aout, "OHAudio pause failed (%d)", err);
++            SetRendererClockRunning(p_sys, CLOCK_RESUME);
++            return;
++        }
+         p_sys->is_playing = false;
+         p_sys->last_write_time = 0;
+         msg_Dbg(p_aout, "Audio paused");
+     } else if (!b_paused && !p_sys->is_playing) {
+-        OH_AudioRenderer_Start(p_sys->p_renderer);
++        OH_AudioStream_Result err = OH_AudioRenderer_Start(p_sys->p_renderer);
++        if (err != AUDIOSTREAM_SUCCESS) {
++            msg_Err(p_aout, "OHAudio resume failed (%d), restarting output", err);
++            aout_RestartRequest(p_aout, AOUT_RESTART_OUTPUT);
++            return;
++        }
+         p_sys->is_playing = true;
+-        SetRendererClockRunning(p_sys, true);
++        SetRendererClockRunning(p_sys, CLOCK_RESUME);
+         msg_Dbg(p_aout, "Audio resumed");
+     }
+ }
+@@ -1188,8 +1211,8 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+     if (!clock_valid)
+         hardware_delay = p_sys->estimated_hardware_latency + __MAX(queue->submitted_until - now, 0);
+     vlc_mutex_unlock(&queue->lock);
+-    /* Flush resets the device playhead. A stale estimate during re-priming
+-     * can make the core insert synchronization silence. */
++    /* A short fallback estimate after flush or resume can cause the core
++     * to insert silence and immediately flush the preserved audio. */
+     if (clock_restarting) {
+         *delay = 0;
+         return VLC_EGENERIC;
