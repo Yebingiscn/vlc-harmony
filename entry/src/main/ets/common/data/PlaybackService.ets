@@ -124,6 +124,11 @@ export interface PlaybackListener {
   onChange?(s: PlaybackState): void;
 }
 
+interface PreloadedLibVlc {
+  optionsKey: string;
+  lib: LibVLC;
+}
+
 export class PlaybackService {
   private static instance: PlaybackService | null = null;
   private queue: MediaWrapper[] = [];
@@ -162,6 +167,8 @@ export class PlaybackService {
   /** Identifies the current queue's history bucket, so index changes are persisted too. */
   private queueHistoryType: PlaybackQueueHistoryType | null = null;
   private lib: LibVLC | null = null;
+  private libWarmup: Promise<PreloadedLibVlc | null> | null = null;
+  private libGeneration: number = 0;
   private player: MediaPlayer | null = null;
   private videoVrrAllowed: boolean = false;
   private audioEffectPreset: number = 0;
@@ -213,6 +220,13 @@ export class PlaybackService {
 
   static getState(): PlayState {
     return PlaybackService.getInstance().getState();
+  }
+
+  static preloadLibrary(): void {
+    const service = PlaybackService.getInstance();
+    if (!service.inited && !service.initializing && service.libWarmup === null) {
+      service.libWarmup = service.preloadLibVlc();
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -1124,6 +1138,10 @@ export class PlaybackService {
   }
 
   release(): void {
+    this.libGeneration++;
+    const warmup = this.libWarmup;
+    this.libWarmup = null;
+    void warmup?.then((preloaded: PreloadedLibVlc | null) => preloaded?.lib.release());
     this.teardownAudioEnvironment();
     if (this.rendererDiscoverer) {
       this.rendererDiscoverer.stop();
@@ -1170,9 +1188,15 @@ export class PlaybackService {
       return;
     }
     this.initializing = true;
+    const generation = this.libGeneration;
     try {
       hilog.info(LOG_DOMAIN, LOG_TAG, '[VLC] PlaybackService.init start');
-      this.lib = new LibVLC(await this.buildLibVlcAudioOptions());
+      const lib = await this.loadLibVlc();
+      if (generation !== this.libGeneration) {
+        lib.release();
+        return;
+      }
+      this.lib = lib;
       if (this.lib.getHandle() === 0) {
         hilog.error(LOG_DOMAIN, LOG_TAG, '[VLC] LibVLC create FAILED');
         this.lib.release();
@@ -1263,6 +1287,41 @@ export class PlaybackService {
         (e as Error).message ?? String(e));
     } finally {
       this.initializing = false;
+    }
+  }
+
+  private async preloadLibVlc(): Promise<PreloadedLibVlc | null> {
+    try {
+      const options = await this.buildLibVlcAudioOptions();
+      const lib = await LibVLC.createAsync(options);
+      if (lib.getHandle() !== 0) {
+        return { optionsKey: JSON.stringify(options), lib: lib };
+      }
+      lib.release();
+    } catch (error) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, '[VLC] Library preload failed: %{public}s',
+        (error as Error).message ?? String(error));
+    }
+    return null;
+  }
+
+  private async loadLibVlc(): Promise<LibVLC> {
+    const warmup = this.libWarmup;
+    this.libWarmup = null;
+    const options = await this.buildLibVlcAudioOptions();
+    const preloaded = warmup === null ? null : await warmup;
+    if (preloaded === null) {
+      return LibVLC.createAsync(options);
+    }
+    if (preloaded.optionsKey === JSON.stringify(options)) {
+      hilog.info(LOG_DOMAIN, LOG_TAG, '[VLC] Using preloaded library');
+      return preloaded.lib;
+    }
+    // Preferences may have changed since preload. Keep the plugin bank alive until the new instance is ready.
+    try {
+      return await LibVLC.createAsync(options);
+    } finally {
+      preloaded.lib.release();
     }
   }
 

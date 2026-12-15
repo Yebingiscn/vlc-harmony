@@ -63,8 +63,13 @@ export struct AboutFragmentPage {
             .margin({ top: 16 })
             .onClick(() => OpenLink.open(SOURCE_CODE_URL))
 
+          Text('湘ICP备2026020722号-4A\n')
+            .fontSize(14)
+            .width('100%')
+            .textAlign(TextAlign.Center)
+
           // 版权信息
-          Text('郴州液态科技有限公司 版权所有 © 2025')
+          Text('郴州液态科技有限公司 版权所有 © 2025 \n')
             .fontSize(14)
             .width('100%')
             .textAlign(TextAlign.Center)
@@ -73,7 +78,12 @@ export struct AboutFragmentPage {
         .constraintSize({ minHeight: '100%' })
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
-        .padding({ left: 32, right: 32, top: 72, bottom: 72 })
+        .padding({
+          left: 32,
+          right: 32,
+          top: 72,
+          bottom: 72
+        })
       }
       .width('100%')
       .height('100%')

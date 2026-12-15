@@ -13,6 +13,7 @@ export class AudioPlayerRoute {
   artist: string = '';
   artworkPath: string = '';
   lyrics: LyricsDocument | null = null;
+  playbackRequest: Promise<void> | null = null;
   releaseSource?: () => void;
 
   static trackPrefix(scope: string, uri: string): string {

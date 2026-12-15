@@ -25,6 +25,7 @@ import {
   HARDWARE_ACCELERATION_LABELS,
   HARDWARE_ACCELERATION_VALUES,
   HardwareAccelerationDialog,
+  hardwareAccelerationLabel,
 } from './HardwareAccelerationDialog';
 import {
   BACKGROUND_PIP_DEFAULT,
@@ -53,22 +54,27 @@ export struct PreferencesActivityPage {
   /** 视频屏幕方向当前选中值(弹窗初始态 + 行摘要刷新)。 */
   @Local orientationValue: string = SCREEN_ORIENTATION_DEFAULT;
   @Local orientationDialogId: number = -1;
-  /** 硬件加速当前选中值(弹窗初始态)。 */
+  /** 硬件加速当前选中值(弹窗和行摘要共用)。 */
   @Local hardwareAccelerationValue: string = HARDWARE_ACCELERATION_DEFAULT;
   @Local hardwareAccelerationDialogId: number = -1;
-  /** 背景/画中画模式当前选中值(弹窗初始态)。 */
+  /** 背景/画中画模式当前选中值(弹窗和行摘要共用)。 */
   @Local backgroundPipValue: string = BACKGROUND_PIP_DEFAULT;
   @Local backgroundPipDialogId: number = -1;
-  /** 按流量计费的网络下对串流的处理当前选中值(弹窗初始态)。 */
+  /** 按流量计费的网络下对串流的处理当前选中值(弹窗和行摘要共用)。 */
   @Local meteredConnectionValue: string = METERED_CONNECTION_DEFAULT;
   @Local meteredConnectionDialogId: number = -1;
-  /** 变更行摘要后重建列表项。 */
+  /** 重置需要确认的复选框。 */
   @Local rowVersion: number = 0;
   @Local historyDisableConfirmOpen: boolean = false;
   @Local historyDisableSheetType: string = '';
+  private savingChoice: boolean = false;
+  private choiceRevision: number = 0;
 
-  async aboutToAppear(): Promise<void> {
+  aboutToAppear(): void {
     this.sections = SettingsHomeCatalog.create();
+  }
+
+  private async loadToggleValues(): Promise<void> {
     const values: Record<string, boolean> = {};
     // 启动时从 prefs 读 toggle 真值,缺省回退到 item.defaultOn。
     // 此前直接用 item.defaultOn,导致切换不持久化、重启后回退到硬编码默认。
@@ -80,8 +86,22 @@ export struct PreferencesActivityPage {
       }
     }
     this.toggleValues = values;
-    await this.loadOrientationSummary();
-    await this.loadMeteredConnectionSummary();
+  }
+
+  private async loadChoiceValues(): Promise<void> {
+    const revision = this.choiceRevision;
+    const values: string[] = await Promise.all([
+      Settings.getString(Settings.SCREEN_ORIENTATION, SCREEN_ORIENTATION_DEFAULT),
+      Settings.getString(Settings.KEY_HARDWARE_ACCELERATION, HARDWARE_ACCELERATION_DEFAULT),
+      Settings.getString(Settings.KEY_VIDEO_APP_SWITCH, BACKGROUND_PIP_DEFAULT),
+      Settings.getString(Settings.KEY_METERED_CONNECTION, METERED_CONNECTION_DEFAULT),
+    ]);
+    if (revision === this.choiceRevision) {
+      this.orientationValue = values[0];
+      this.hardwareAccelerationValue = values[1];
+      this.backgroundPipValue = values[2];
+      this.meteredConnectionValue = values[3];
+    }
   }
 
   isItemEnabled(item: SettingsHomeItem): boolean {
@@ -124,6 +144,9 @@ export struct PreferencesActivityPage {
   }
 
   onSettingAction(item: SettingsHomeItem): void {
+    if (this.savingChoice) {
+      return;
+    }
     if (item.key === Settings.SCREEN_ORIENTATION) {
       this.openOrientationDialog();
       return;
@@ -148,6 +171,23 @@ export struct PreferencesActivityPage {
       return;
     }
     UiFeedback.showToast({ message: `“${item.key}”功能暂未实现` });
+  }
+
+  private settingSummary(item: SettingsHomeItem): string {
+    switch (item.key) {
+      case Settings.SCREEN_ORIENTATION:
+        return screenOrientationLabel(this.orientationValue);
+      case Settings.KEY_METERED_CONNECTION:
+        return meteredConnectionLabel(this.meteredConnectionValue);
+      case Settings.KEY_HARDWARE_ACCELERATION:
+        return `${hardwareAccelerationLabel(this.hardwareAccelerationValue)}\n${item.summary}`;
+      case 'background_pip': {
+        const index = BACKGROUND_PIP_VALUES.indexOf(this.backgroundPipValue);
+        return `${BACKGROUND_PIP_LABELS[Math.max(0, index)]}\n${item.summary}`;
+      }
+      default:
+        return item.summary;
+    }
   }
 
   @Builder
@@ -277,13 +317,13 @@ export struct PreferencesActivityPage {
           .fontColor(this.isItemEnabled(item) ? $r('app.color.list_title') : $r('app.color.grey700'))
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (item.summary.length > 0) {
-          Text(item.summary)
+        if (this.settingSummary(item).length > 0) {
+          Text(this.settingSummary(item))
             .fontSize(14)
             .fontColor(this.isItemEnabled(item) ? $r('app.color.list_subtitle') : $r('app.color.grey600'))
             .lineHeight(20)
             .margin({ top: 4 })
-            .maxLines(3)
+            .maxLines(item.key === Settings.KEY_HARDWARE_ACCELERATION ? 4 : 3)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
@@ -431,6 +471,10 @@ export struct PreferencesActivityPage {
       }
     })
     .titleMode(HdsNavDestinationTitleMode.MINI)
+    .onShown(() => {
+      void this.loadToggleValues();
+      void this.loadChoiceValues();
+    })
     .onBackPressed(() => {
       NavController.pop();
       return true;
@@ -550,21 +594,21 @@ export struct PreferencesActivityPage {
     .backgroundColor($r('app.color.background_default'))
   }
 
-  private async loadOrientationSummary(): Promise<void> {
-    const value: string = await Settings.getString(Settings.SCREEN_ORIENTATION, SCREEN_ORIENTATION_DEFAULT);
-    this.orientationValue = value;
-    this.updateOrientationSummary(value);
-  }
-
-  private updateOrientationSummary(value: string): void {
-    for (const section of this.sections) {
-      for (const item of section.items) {
-        if (item.key === Settings.SCREEN_ORIENTATION) {
-          item.summary = screenOrientationLabel(value);
-          this.rowVersion++;
-          return;
-        }
+  private async saveChoice(key: string, value: string, apply: () => void, close: () => void): Promise<void> {
+    if (this.savingChoice) {
+      return;
+    }
+    this.savingChoice = true;
+    try {
+      if (await Settings.tryPut(key, value)) {
+        this.choiceRevision++;
+        apply();
+      } else {
+        UiFeedback.showToast({ message: $r('app.string.encountered_error_message') });
       }
+      close();
+    } finally {
+      this.savingChoice = false;
     }
   }
 
@@ -650,10 +694,9 @@ export struct PreferencesActivityPage {
   }
 
   private onOrientationSelect(value: string): void {
-    this.orientationValue = value;
-    Settings.put(Settings.SCREEN_ORIENTATION, value);
-    this.updateOrientationSummary(value);
-    this.closeOrientationDialog();
+    void this.saveChoice(Settings.SCREEN_ORIENTATION, value, () => {
+      this.orientationValue = value;
+    }, () => this.closeOrientationDialog());
   }
 
   private openHardwareAccelerationDialog(): void {
@@ -690,9 +733,9 @@ export struct PreferencesActivityPage {
   }
 
   private onHardwareAccelerationSelect(value: string): void {
-    this.hardwareAccelerationValue = value;
-    Settings.put(Settings.KEY_HARDWARE_ACCELERATION, value);
-    this.closeHardwareAccelerationDialog();
+    void this.saveChoice(Settings.KEY_HARDWARE_ACCELERATION, value, () => {
+      this.hardwareAccelerationValue = value;
+    }, () => this.closeHardwareAccelerationDialog());
   }
 
   private openBackgroundPipDialog(): void {
@@ -729,27 +772,9 @@ export struct PreferencesActivityPage {
   }
 
   private onBackgroundPipSelect(value: string): void {
-    this.backgroundPipValue = value;
-    Settings.put(Settings.KEY_VIDEO_APP_SWITCH, value);
-    this.closeBackgroundPipDialog();
-  }
-
-  private async loadMeteredConnectionSummary(): Promise<void> {
-    const value: string = await Settings.getString(Settings.KEY_METERED_CONNECTION, METERED_CONNECTION_DEFAULT);
-    this.meteredConnectionValue = value;
-    this.updateMeteredConnectionSummary(value);
-  }
-
-  private updateMeteredConnectionSummary(value: string): void {
-    for (const section of this.sections) {
-      for (const item of section.items) {
-        if (item.key === Settings.KEY_METERED_CONNECTION) {
-          item.summary = meteredConnectionLabel(value);
-          this.rowVersion++;
-          return;
-        }
-      }
-    }
+    void this.saveChoice(Settings.KEY_VIDEO_APP_SWITCH, value, () => {
+      this.backgroundPipValue = value;
+    }, () => this.closeBackgroundPipDialog());
   }
 
   private openMeteredConnectionDialog(): void {
@@ -786,10 +811,9 @@ export struct PreferencesActivityPage {
   }
 
   private onMeteredConnectionSelect(value: string): void {
-    this.meteredConnectionValue = value;
-    Settings.put(Settings.KEY_METERED_CONNECTION, value);
-    this.updateMeteredConnectionSummary(value);
-    this.closeMeteredConnectionDialog();
+    void this.saveChoice(Settings.KEY_METERED_CONNECTION, value, () => {
+      this.meteredConnectionValue = value;
+    }, () => this.closeMeteredConnectionDialog());
   }
 
   private cancelHistoryDisableSheet(): void {

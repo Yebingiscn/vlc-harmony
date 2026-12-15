@@ -2042,7 +2042,8 @@ export struct VideoPlayerPage {
           onConfirm: (s: ControlsState) => this.onControlsConfirm(s),
         }).width('100%')
       } else if (this.sheetKind === 'audioEffects') {
-        AudioEffectsDialog({ reserveSystemCloseSpace: true, onClose: () => this.closeSheet() }).width('100%')
+        AudioEffectsDialog({ reserveSystemCloseSpace: true, fillHeight: true, onClose: () => this.closeSheet() })
+          .width('100%').height('100%')
       } else if (this.sheetKind === 'videoInfo') {
         VideoInfoDialog({
           title: this.vm.title,

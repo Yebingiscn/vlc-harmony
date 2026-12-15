@@ -1,6 +1,6 @@
 import { UiFeedback } from '../common/utils/UiFeedback';
 import { BOTTOM_SHEET_TOP_CORNERS, NATIVE_BOTTOM_SHEET_RADIUS } from '../common/constants/BottomSheetStyle';
-import { PlaybackMode, PlaybackService, PlaybackState } from '../common/data/PlaybackService';
+import { PlaybackListener, PlaybackMode, PlaybackService, PlaybackState } from '../common/data/PlaybackService';
 import { PlaybackHistory } from '../common/data/PlaybackHistory';
 import { AudioPlayerRoute, NavController } from '../common/data/NavController';
 import { AudioPlayerDismissDrag } from '../common/data/AudioPlayerDismissDrag';
@@ -38,6 +38,7 @@ const AUDIO_DETAIL_TRANSITION: TransitionEffect = TransitionEffect.asymmetric(
 const AUDIO_LIST_SURFACE_TRANSITION: TransitionEffect = TransitionEffect.asymmetric(
   TransitionEffect.OPACITY, TransitionEffect.IDENTITY
 );
+const AUDIO_MORE_BUTTON_SIZE: number = 40;
 
 /**
  * AudioPlayerPage —— 音频播放详情页。
@@ -45,7 +46,7 @@ const AUDIO_LIST_SURFACE_TRANSITION: TransitionEffect = TransitionEffect.asymmet
  * 绑定 PlaybackService 事件驱动。
  */
 @ObservedV2
-class AudioPlayerViewModel {
+class AudioPlayerViewModel implements PlaybackListener {
   @Trace uri: string = '';
   @Trace waitingForUri: string = '';
   @Trace state: PlayState = PlayState.IDLE;
@@ -61,58 +62,57 @@ class AudioPlayerViewModel {
   /** A-B 循环回调：到 B 点时跳回 A。由 Page 层注入。 */
   onAbLoopCheck: (() => void) | null = null;
   onProgress: (() => void) | null = null;
-  private listenerId: number = 0;
+  private playbackRequest: Promise<void> | null = null;
   private lastRecordedUri: string = '';
 
-  attach(): void {
-    this.listenerId = setInterval(() => {
-      const currentUri: string = PlaybackService.getCurrent()?.uri ?? '';
-      // 队列准备是异步的，不能让上一首的轮询快照覆盖点击时的封面和标题。
-      if (this.waitingForUri.length > 0 && currentUri !== this.waitingForUri) {
-        return;
-      }
-      this.waitingForUri = '';
-      this.uri = currentUri;
-      const s: PlaybackState = PlaybackService.snapshot();
-      const prev = this.state;
-      this.state = s.state;
-      this.duration = s.duration;
-      this.position = s.position;
-      this.title = s.title;
-      this.artist = s.artist.length > 0 ? s.artist : (PlaybackService.getCurrent()?.artistName ?? '');
-      this.artworkPath = s.artworkPath;
-      this.playbackMode = s.mode;
-      this.speed = s.speed;
-      this.globalSpeedEnabled = s.globalSpeedEnabled;
-      this.onProgress?.();
-      // 记录播放历史:状态转为 PLAYING 且非重复记录同一曲目
-      if (s.state === PlayState.PLAYING && prev !== PlayState.PLAYING && this.title.length > 0) {
-        const cur = PlaybackService.getCurrent();
-        const uri = cur ? cur.uri : '';
-        if (uri.length > 0 && uri !== this.lastRecordedUri) {
-          this.lastRecordedUri = uri;
-          void PlaybackHistory.record(
-            uri,
-            this.title,
-            s.duration,
-            this.artworkPath,
-            cur?.artistName ?? '',
-            cur?.albumName ?? '',
-            'audio',
-          );
+  attach(request: Promise<void> | null): void {
+    this.playbackRequest = request;
+    PlaybackService.addListener(this);
+    this.onChange(PlaybackService.snapshot());
+    if (request !== null && this.waitingForUri.length > 0) {
+      // 页面出现前可能已经跳过了请求的曲目；请求结束后直接接管当前播放状态。
+      const syncCurrent = (): void => {
+        if (this.playbackRequest === request && this.waitingForUri.length > 0) {
+          this.waitingForUri = '';
+          this.onChange(PlaybackService.snapshot());
         }
-      }
-      if (this.onAbLoopCheck !== null) {
-        this.onAbLoopCheck();
-      }
-    }, 300);
+      };
+      void request.then(syncCurrent, syncCurrent);
+    }
   }
 
   detach(): void {
-    if (this.listenerId > 0) {
-      clearInterval(this.listenerId);
-      this.listenerId = 0;
+    this.playbackRequest = null;
+    PlaybackService.removeListener(this);
+  }
+
+  onChange(s: PlaybackState): void {
+    const cur = PlaybackService.getCurrent();
+    const uri: string = cur?.uri ?? '';
+    // 队列准备期间保留点击时的封面和标题，避免上一首覆盖转场首帧。
+    if (this.waitingForUri.length > 0 && uri !== this.waitingForUri) {
+      return;
     }
+    this.waitingForUri = '';
+    this.uri = uri;
+    const prev: PlayState = this.state;
+    this.state = s.state;
+    this.duration = s.duration;
+    this.position = s.position;
+    this.title = s.title;
+    this.artist = s.artist.length > 0 ? s.artist : (cur?.artistName ?? '');
+    this.artworkPath = s.artworkPath;
+    this.playbackMode = s.mode;
+    this.speed = s.speed;
+    this.globalSpeedEnabled = s.globalSpeedEnabled;
+    this.onProgress?.();
+    if (s.state === PlayState.PLAYING && prev !== PlayState.PLAYING && this.title.length > 0 &&
+      uri.length > 0 && uri !== this.lastRecordedUri) {
+      this.lastRecordedUri = uri;
+      void PlaybackHistory.record(uri, this.title, s.duration, this.artworkPath,
+        cur?.artistName ?? '', cur?.albumName ?? '', 'audio');
+    }
+    this.onAbLoopCheck?.();
   }
 
   toggleLock(): void {
@@ -202,9 +202,8 @@ export struct AudioPlayerPage {
         PlaybackService.seek(this.abPointA);
       }
     };
-    this.vm.attach();
     this.vm.onProgress = () => this.updateLyrics();
-    this.updateLyrics();
+    this.vm.attach(this.sourceRoute?.playbackRequest ?? null);
   }
 
   aboutToDisappear(): void {
@@ -239,6 +238,7 @@ export struct AudioPlayerPage {
 
   @Monitor('wideLayout')
   onWideLayoutChange(): void {
+    this.advancedOptionsOpen = false;
     if (this.lyricsVisible) {
       this.lastLyricsTouch = 1;
     }
@@ -334,39 +334,78 @@ export struct AudioPlayerPage {
   }
 
   @Builder
+  playerMoreButton() {
+    Button({ type: ButtonType.Circle, stateEffect: false }) {
+      Image($r('app.media.ic_player_more'))
+        .width(24)
+        .height(24)
+        .fillColor($r('app.color.list_title'))
+    }
+    .width(AUDIO_MORE_BUTTON_SIZE)
+    .height(AUDIO_MORE_BUTTON_SIZE)
+    .flexShrink(0)
+    .padding(0)
+    .backgroundColor(Color.Transparent)
+    .accessibilityText($r('app.string.more'))
+    .onClick(() => {
+      this.advancedOptionsOpen = true;
+    })
+    .bindMenu(this.advancedOptionsOpen!!, this.advancedOptionsMenu(), {
+      placement: Placement.Top,
+      showInSubWindow: true
+    })
+  }
+
+  @Builder
+  trackDetails() {
+    Column() {
+      Text(this.vm.title)
+        .fontSize(18)
+        .fontColor($r('app.color.list_title'))
+        .fontWeight(FontWeight.Medium)
+        .geometryTransition(this.sharedElementId('title'))
+        .transition(TransitionEffect.OPACITY)
+        .id('audio-detail-title')
+        .maxLines(1)
+        .constraintSize({ maxWidth: '100%' })
+        .textAlign(TextAlign.Center)
+        .textOverflow({ overflow: TextOverflow.MARQUEE })
+        .marqueeOptions({ start: !this.closing && !this.dismissDragging, fadeout: true })
+        .margin({ bottom: 4 })
+      Text(this.vm.artist.length > 0 ? this.vm.artist : $r('app.string.unknown_artist'))
+        .fontSize(14)
+        .fontColor($r('app.color.list_subtitle'))
+        .maxLines(1)
+        .constraintSize({ maxWidth: '100%' })
+        .textAlign(TextAlign.Center)
+        .textOverflow({ overflow: TextOverflow.MARQUEE })
+        .marqueeOptions({ start: !this.closing && !this.dismissDragging, fadeout: true })
+        .geometryTransition(this.sharedElementId('artist'))
+        .transition(this.sharedElementId('artist').length > 0 ? TransitionEffect.OPACITY : AUDIO_DETAIL_TRANSITION)
+        .id('audio-detail-artist')
+    }
+    .flexShrink(1)
+    .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
   playbackFooter() {
+    // 横屏底栏与上方封面、歌词的两个等宽区域对齐。
     Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column, alignItems: ItemAlign.Center }) {
-      // 曲目标题 + 艺术家
-      Column() {
-        Text(this.vm.title)
-          .fontSize(18)
-          .fontColor($r('app.color.list_title'))
-          .fontWeight(FontWeight.Medium)
-          .geometryTransition(this.sharedElementId('title'))
-          .transition(TransitionEffect.OPACITY)
-          .id('audio-detail-title')
-          .maxLines(1)
-          .constraintSize({ maxWidth: '100%' })
-          .textAlign(TextAlign.Center)
-          .textOverflow({ overflow: TextOverflow.MARQUEE })
-          .marqueeOptions({ start: !this.closing && !this.dismissDragging, fadeout: true })
-          .margin({ bottom: 4 })
-        Text(this.vm.artist.length > 0 ? this.vm.artist : $r('app.string.unknown_artist'))
-          .fontSize(14)
-          .fontColor($r('app.color.list_subtitle'))
-          .maxLines(1)
-          .constraintSize({ maxWidth: '100%' })
-          .textAlign(TextAlign.Center)
-          .textOverflow({ overflow: TextOverflow.MARQUEE })
-          .marqueeOptions({ start: !this.closing && !this.dismissDragging, fadeout: true })
-          .geometryTransition(this.sharedElementId('artist'))
-          .transition(
-            this.sharedElementId('artist').length > 0 ? TransitionEffect.OPACITY : AUDIO_DETAIL_TRANSITION)
-          .id('audio-detail-artist')
+      Row({ space: 4 }) {
+        // 左侧留出等宽空间，让曲目信息保持在封面中轴线上。
+        Row().width(AUDIO_MORE_BUTTON_SIZE).height(1)
+        this.trackDetails()
+        this.playerMoreButton()
       }
-      .width(this.wideLayout ? '34%' : '100%')
-      .padding({ left: 24, right: 24, bottom: this.compactHeight ? 4 : 12 })
-      .alignItems(HorizontalAlign.Center)
+      .width(this.wideLayout ? '50%' : '100%')
+      .padding({
+        left: this.wideLayout ? 12 : 24,
+        right: this.wideLayout ? 12 : 24,
+        bottom: this.compactHeight ? 4 : 12
+      })
+      .alignItems(VerticalAlign.Center)
+      .justifyContent(FlexAlign.Center)
 
       Column() {
         // A-B 循环状态行（贴进度条上方，对齐视频端 bottomBar）
@@ -378,20 +417,15 @@ export struct AudioPlayerPage {
               .layoutWeight(1)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (this.abActive) {
-              Text($r('app.string.close'))
-                .fontSize(12)
-                .fontColor('#FFFFFF')
-                .padding({
-                  left: 12,
-                  right: 12,
-                  top: 4,
-                  bottom: 4
-                })
-                .borderRadius(12)
-                .backgroundColor('#33FFFFFF')
-                .onClick(() => this.resetAb())
-            } else {
+            Text(this.abActive ? $r('app.string.close') : $r('app.string.cancel'))
+              .fontSize(12)
+              .fontColor('#FFFFFF')
+              .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+              .borderRadius(12)
+              .backgroundColor('#33FFFFFF')
+              .margin({ right: this.abActive ? 0 : 8 })
+              .onClick(() => this.resetAb())
+            if (!this.abActive) {
               Text($r('app.string.set_b_point'))
                 .fontSize(12)
                 .fontColor('#FFFFFF')
@@ -493,14 +527,14 @@ export struct AudioPlayerPage {
         }
         .width('100%')
         .padding({
-          left: 24,
-          right: 24,
+          left: this.wideLayout ? 12 : 24,
+          right: this.wideLayout ? 12 : 24,
           top: this.compactHeight ? 4 : 8,
           bottom: this.compactHeight ? 16 : 32
         })
         .alignItems(VerticalAlign.Center)
       }
-      .width(this.wideLayout ? '66%' : '100%')
+      .width(this.wideLayout ? '50%' : '100%')
     }
     .width('100%')
     .height(LayoutPolicy.wrapContent)
@@ -535,67 +569,6 @@ export struct AudioPlayerPage {
             AUDIO_LIST_SURFACE_TRANSITION : TransitionEffect.OPACITY)
           .id('audio-detail-surface')
         Column() {
-          // 头部:返回 + 标题 + A-B 指示灯 + 更多
-          Row() {
-            Image($r('app.media.ic_arrow_back')).width(24).height(24).fillColor($r('app.color.list_title'))
-              .onClick(() => this.closePlayer())
-            Text(this.vm.title)
-              .fontSize(16)
-              .fontColor($r('app.color.list_title'))
-              .layoutWeight(1)
-              .margin({ left: 8 })
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.MARQUEE })
-              .marqueeOptions({ start: !this.closing && !this.dismissDragging, fadeout: true })
-            if (this.abPointA >= 0) {
-              Text('A-B')
-                .fontSize(11)
-                .fontColor('#FFFFFF')
-                .padding({
-                  left: 6,
-                  right: 6,
-                  top: 2,
-                  bottom: 2
-                })
-                .borderRadius(8)
-                .backgroundColor('#FF8800')
-                .margin({ right: 8 })
-                .onClick(() => this.resetAb())
-            }
-            Image($r('app.media.ic_player_more'))
-              .width(24)
-              .height(24)
-              .fillColor($r('app.color.list_title'))
-              .onClick(() => {
-                this.advancedOptionsOpen = true;
-              })
-              .bindMenu(this.advancedOptionsOpen!!, this.advancedOptionsMenu(), {
-                placement: Placement.BottomLeft,
-                showInSubWindow: true
-              })
-          }
-          .width('100%')
-          .padding({
-            left: 12,
-            right: 12,
-            top: this.compactHeight ? 24 : 44,
-            bottom: 8
-          })
-          .alignItems(VerticalAlign.Center)
-          .linearGradient({ angle: 180, colors: [['#66000000', 0.0], ['#00000000', 1.0]] })
-          .transition(AUDIO_DETAIL_TRANSITION)
-          .gesture(
-            PanGesture({ direction: PanDirection.Vertical, distance: 8 })
-              .onActionStart((event: GestureEvent) => this.startDismissDrag(event.offsetY))
-              .onActionUpdate((event: GestureEvent) => this.updateDismissDrag(event.offsetY))
-              .onActionEnd((event: GestureEvent) => this.endDismissDrag(event.offsetY, event.velocityY))
-              .onActionCancel(() => {
-                if (this.dismissDragging) {
-                  this.reboundDismissDrag();
-                }
-              })
-          )
-
           // 睡眠定时器指示灯
           if (this.sleepTimer !== -1) {
             Row() {
@@ -624,7 +597,7 @@ export struct AudioPlayerPage {
                   .constraintSize({ maxHeight: '100%' })
                   .objectFit(ImageFit.Cover)
                   .autoResize(false)
-                  .syncLoad(true)
+                  .syncLoad(false)
                   .fillColor(this.vm.artworkPath.length > 0 ? Color.Transparent : $r('app.color.list_subtitle'))
                   .borderRadius(8)
                   .clip(true)
@@ -665,7 +638,7 @@ export struct AudioPlayerPage {
           }
           .layoutWeight(1)
           .width('100%')
-          .padding({ top: this.compactHeight ? 4 : 12, bottom: this.compactHeight ? 4 : 12 })
+          .padding({ top: this.compactHeight && !this.wideLayout ? 4 : 12, bottom: this.compactHeight ? 4 : 12 })
           .displayCount(this.wideLayout ? 2 : 1)
           .index(!this.wideLayout && this.showLyrics ? 1 : 0)
           .vertical(false)
@@ -690,6 +663,7 @@ export struct AudioPlayerPage {
         }
         .width('100%')
         .height('100%')
+        .padding({ top: this.wideLayout ? 0 : this.compactHeight ? 24 : 44 })
 
         // 锁定遮罩：全屏拦截触摸 + 最左侧锁图标
         if (this.vm.locked) {
@@ -779,7 +753,11 @@ export struct AudioPlayerPage {
               .width('100%').layoutWeight(1)
               .backgroundColor(Color.Transparent)
               .onClick(() => this.animateClose(() => this.audioEffectsOpen = false))
-            AudioEffectsDialog({ onClose: () => this.animateClose(() => this.audioEffectsOpen = false) })
+            AudioEffectsDialog({
+              fillHeight: this.compactHeight,
+              onClose: () => this.animateClose(() => this.audioEffectsOpen = false)
+            })
+              .height(this.compactHeight ? '94%' : LayoutPolicy.wrapContent)
               .borderRadius(BOTTOM_SHEET_TOP_CORNERS)
               .clip(true)
           }
@@ -950,6 +928,7 @@ export struct AudioPlayerPage {
     PlayerAdvancedOptions({
       items: buildPlayerAdvancedOptions('audio'),
       activeIds: this.advancedActiveIds(),
+      maxHeight: this.viewportHeight > 0 ? Math.max(40, this.viewportHeight - (this.wideLayout ? 112 : 168)) : undefined,
       onSelect: (id: PlayerAdvancedOptionId): void => {
         this.pendingAdvancedAction = id;
         this.advancedOptionsOpen = false;
@@ -1201,7 +1180,7 @@ export struct AudioPlayerPage {
     if (this.vm.waitingForUri.length > 0) {
       return;
     }
-    const uri: string = PlaybackService.getCurrent()?.uri ?? '';
+    const uri: string = this.vm.uri;
     if (uri !== this.lyricUri) {
       this.abPointA = -1;
       this.abPointB = -1;

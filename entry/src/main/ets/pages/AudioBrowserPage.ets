@@ -654,7 +654,8 @@ export struct AudioBrowserPage {
     this.audioPlayerOpening = true;
     const queue = list.map(tk => new QueueItem(tk.id, tk.title, tk.uri, tk.artistName, tk.albumName, tk.artworkPath));
     // 播放器首次初始化可能耗时，页面先响应点击；播放队列在后台准备。
-    void PlaybackService.playList(queue, list.indexOf(t), true).catch(() => {
+    const playbackRequest: Promise<void> = PlaybackService.playList(queue, list.indexOf(t), true);
+    void playbackRequest.catch(() => {
       this.audioPlayerOpening = false;
       UiFeedback.showToast({ message: '无法播放该音频' });
     });
@@ -677,6 +678,7 @@ export struct AudioBrowserPage {
       route.title = t.title;
       route.artist = t.artistName;
       route.artworkPath = t.artworkPath;
+      route.playbackRequest = playbackRequest;
       if (!NavController.openAudioPlayer(this.getUIContext(), route)) {
         route.releaseSource?.();
       }

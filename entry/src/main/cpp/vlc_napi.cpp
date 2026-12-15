@@ -821,15 +821,29 @@ LibEntry *FindLibLocked(uint32_t h)
 
 // 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ LibVLC 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
-napi_value LibvlcCreate(napi_env env, napi_callback_info info)
+std::vector<std::string> ReadLibvlcOptions(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
     napi_value argv[1];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::vector<std::string> options;
+    bool isArray = false;
+    if (argc == 1 && napi_is_array(env, argv[0], &isArray) == napi_ok && isArray) {
+        uint32_t len = 0;
+        napi_get_array_length(env, argv[0], &len);
+        for (uint32_t i = 0; i < len; ++i) {
+            napi_value item;
+            if (napi_get_element(env, argv[0], i, &item) == napi_ok) {
+                options.push_back(GetString(env, item));
+            }
+        }
+    }
+    return options;
+}
 
-    std::string pluginPath = ResolvePluginPath();
-    std::string pp = "--plugin-path=" + pluginPath;
-    std::vector<std::string> optStorage;
+libvlc_instance_t *CreateLibvlcInstance(const std::vector<std::string> &options)
+{
+    std::string pp = "--plugin-path=" + ResolvePluginPath();
     std::vector<const char *> argvVlc;
     argvVlc.push_back(pp.c_str());
     // Debug 级 libVLC 日志会和 4K 解码线程争用 hilog；默认仅保留错误/警告。
@@ -838,27 +852,23 @@ napi_value LibvlcCreate(napi_env env, napi_callback_info info)
     argvVlc.push_back("--ignore-config");
     argvVlc.push_back("--stats");
 
-    if (argc >= 1) {
-        bool isArray = false;
-        napi_is_array(env, argv[0], &isArray);
-        if (isArray) {
-            uint32_t len = 0;
-            napi_get_array_length(env, argv[0], &len);
-            for (uint32_t i = 0; i < len; ++i) {
-                napi_value item;
-                napi_get_element(env, argv[0], i, &item);
-                optStorage.push_back(GetString(env, item));
-            }
-            for (const auto &s : optStorage) {
-                argvVlc.push_back(s.c_str());
-            }
-        }
+    for (const auto &option : options) {
+        argvVlc.push_back(option.c_str());
     }
 
+    const auto start = std::chrono::steady_clock::now();
     libvlc_instance_t *inst = libvlc_new(static_cast<int>(argvVlc.size()), argvVlc.data());
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    OH_LOG_INFO(LOG_APP, "libvlc_new elapsed=%{public}d ms", static_cast<int>(elapsed.count()));
+    return inst;
+}
+
+uint32_t RegisterLibvlcInstance(libvlc_instance_t *inst)
+{
     if (inst == nullptr) {
         OH_LOG_ERROR(LOG_APP, "libvlc_new FAILED");
-        return U32(env, 0);
+        return 0;
     }
     libvlc_log_set(inst, OnLibvlcLog, nullptr);
     ConfigureFfmpegTrace(Diagnostics().Enabled());
@@ -868,7 +878,56 @@ napi_value LibvlcCreate(napi_env env, napi_callback_info info)
     xMgr.SetSurfaceReadyCallback(OnSurfaceReady);
     xMgr.SetSurfaceDestroyedCallback(OnSurfaceDestroyed);
     OH_LOG_INFO(LOG_APP, "libvlcCreate h=%{public}u inst=%{public}p", h, inst);
-    return U32(env, h);
+    return h;
+}
+
+napi_value LibvlcCreate(napi_env env, napi_callback_info info)
+{
+    return U32(env, RegisterLibvlcInstance(CreateLibvlcInstance(ReadLibvlcOptions(env, info))));
+}
+
+struct LibvlcCreateWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::vector<std::string> options;
+    std::unique_ptr<libvlc_instance_t, decltype(&libvlc_release)> instance{nullptr, libvlc_release};
+};
+
+void ExecuteLibvlcCreate(napi_env, void *data)
+{
+    auto &job = *static_cast<LibvlcCreateWork *>(data);
+    job.instance.reset(CreateLibvlcInstance(job.options));
+}
+
+void CompleteLibvlcCreate(napi_env env, napi_status status, void *data)
+{
+    std::unique_ptr<LibvlcCreateWork> job(static_cast<LibvlcCreateWork *>(data));
+    uint32_t handle = status == napi_ok ? RegisterLibvlcInstance(job->instance.release()) : 0;
+    napi_resolve_deferred(env, job->deferred, U32(env, handle));
+    napi_delete_async_work(env, job->work);
+}
+
+napi_value LibvlcCreateAsync(napi_env env, napi_callback_info info)
+{
+    auto job = std::make_unique<LibvlcCreateWork>();
+    job->options = ReadLibvlcOptions(env, info);
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &job->deferred, &promise) != napi_ok) {
+        return nullptr;
+    }
+    napi_value name = nullptr;
+    if (napi_create_string_utf8(env, "libvlcCreateAsync", NAPI_AUTO_LENGTH, &name) == napi_ok &&
+        napi_create_async_work(env, nullptr, name, ExecuteLibvlcCreate, CompleteLibvlcCreate,
+                               job.get(), &job->work) == napi_ok) {
+        if (napi_queue_async_work(env, job->work) == napi_ok) {
+            job.release();
+            return promise;
+        }
+        napi_delete_async_work(env, job->work);
+    }
+    OH_LOG_ERROR(LOG_APP, "Failed to schedule libvlc creation");
+    napi_resolve_deferred(env, job->deferred, U32(env, 0));
+    return promise;
 }
 
 napi_value LibvlcRelease(napi_env env, napi_callback_info info)
@@ -3362,6 +3421,7 @@ napi_value VlcNapiInit(napi_env env, napi_value exports)
     napi_property_descriptor desc[] = {
         {"setPlaybackDiagnostics", nullptr, SetPlaybackDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"libvlcCreate", nullptr, LibvlcCreate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"libvlcCreateAsync", nullptr, LibvlcCreateAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"libvlcRelease", nullptr, LibvlcRelease, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"mediaCreateLocation", nullptr, MediaCreateLocation, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"mediaCreatePath", nullptr, MediaCreatePath, nullptr, nullptr, nullptr, napi_default, nullptr},

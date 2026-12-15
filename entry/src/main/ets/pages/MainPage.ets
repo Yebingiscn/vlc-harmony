@@ -15,6 +15,7 @@ import { DisplaySettingsDialog } from './DisplaySettingsDialog';
 import { AudioDisplaySettingsDialog } from './AudioDisplaySettingsDialog';
 import { NetworkServerDialog } from './NetworkServerDialog';
 import { PlaybackHistory } from '../common/data/PlaybackHistory';
+import { PlaybackService } from '../common/data/PlaybackService';
 import { HistoryPlayback } from '../common/data/HistoryPlayback';
 import { CapsuleSegmentButtonV2, ColorMetrics, LengthMetrics, SegmentButtonV2Items, uiMaterial } from '@kit.ArkUI';
 import {
@@ -93,6 +94,7 @@ export struct MainPage {
   @Local audioSelectionAll: boolean = false;
 
   async aboutToAppear(): Promise<void> {
+    PlaybackService.preloadLibrary();
     this.incognitoMode = Settings.incognitoMode;
     try {
       this.audioSegmentSelectedBackground = ColorMetrics.resourceColor($r('app.color.orange500'));

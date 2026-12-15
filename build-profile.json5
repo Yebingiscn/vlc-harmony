@@ -5,13 +5,13 @@
         "name": "default",
         "type": "HarmonyOS",
         "material": {
-          "certpath": "C:\\Users\\a1309\\.ohos\\config\\default_vlc-harmony_2enwF20bSr7s37wmjMYBy2xh3ewuroznCqPVs3PSH8w=.cer",
-          "keyAlias": "debugKey",
-          "keyPassword": "0000001B189E62F046869FE54E73AC86FEC9BEFCAEDF0D2C3472DBB3ECCD57612E0C52FAEFE9DCE26B1597",
-          "profile": "C:\\Users\\a1309\\.ohos\\config\\default_vlc-harmony_2enwF20bSr7s37wmjMYBy2xh3ewuroznCqPVs3PSH8w=.p7b",
+          "storeFile": "D:/流心视频/流心VLC/sweet_vlc.p12",
+          "storePassword": "0000001A54EEF666291AD52AB14FAAB4FC555DC2D094366383B4BAC348E24846D2740A5E6B38F03927D3",
+          "keyAlias": "sweet_vlc",
+          "keyPassword": "0000001A83BEEA03C3E8E374033D9BD642EDD3BE4BE3D4E306845A8F60438DBE05F34C421C0A5B5BD4A9",
           "signAlg": "SHA256withECDSA",
-          "storeFile": "C:\\Users\\a1309\\.ohos\\config\\default_vlc-harmony_2enwF20bSr7s37wmjMYBy2xh3ewuroznCqPVs3PSH8w=.p12",
-          "storePassword": "0000001B9B6D9E92EC61FF63F739B40EC175256D188F6414F0BA01A7372A3490769FCC54851E3A2B0F6E46"
+          "profile": "D:/流心视频/流心VLC/流心VLC发布ProfileRelease.p7b",
+          "certpath": "D:/流心视频/流心VLC/流心VLC发布证书.cer"
         }
       }
     ],

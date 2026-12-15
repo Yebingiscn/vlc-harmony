@@ -84,6 +84,7 @@ export struct PlayerAdvancedOptions {
   @Param items: PlayerAdvancedOption[] = [];
   /** 当前激活项的 id 列表，图标和文字用强调色显示。 */
   @Param activeIds: PlayerAdvancedOptionId[] = [];
+  @Param maxHeight: number | undefined = undefined;
   @Event onSelect: (id: PlayerAdvancedOptionId) => void = () => {
   };
 
@@ -114,7 +115,7 @@ export struct PlayerAdvancedOptions {
     }
     .width(268)
     // 高度随项数自适应：少则贴合内容，多则封顶滚动。
-    .height(Math.min(this.items.length * OPTION_ITEM_HEIGHT, OPTION_MAX_HEIGHT))
+    .height(Math.min(this.items.length * OPTION_ITEM_HEIGHT, this.maxHeight ?? OPTION_MAX_HEIGHT))
     .scrollBar(BarState.Off)
     // 菜单圆角和底色由 bindMenu 的系统容器统一绘制，避免内外两层颜色形成灰边。
     .backgroundColor(Color.Transparent)

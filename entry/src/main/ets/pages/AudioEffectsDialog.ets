@@ -62,6 +62,7 @@ const FAMILIES: EffectFamily[] = [
 @ComponentV2
 export struct AudioEffectsDialog {
   @Param reserveSystemCloseSpace: boolean = false;
+  @Param fillHeight: boolean = false;
   @Event onClose: () => void = () => {};
   @Local selected: number = 0;
   @Local family: number = -1;
@@ -70,7 +71,7 @@ export struct AudioEffectsDialog {
   @Local status: number = 0;
   @Local section: EffectSection = EffectSection.PRESETS;
   @Local equalizerOpened: boolean = false;
-  private presetScroller: Scroller = new Scroller();
+  private contentScroller: Scroller = new Scroller();
   private timer: number = -1;
 
   aboutToAppear(): void {
@@ -114,8 +115,7 @@ export struct AudioEffectsDialog {
     if (index === this.family || !this.supportsFamily(index)) {
       return;
     }
-    // A long family can be scrolled; don't carry its offset into a short one.
-    this.presetScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    this.contentScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
     this.showFamily(index);
   }
 
@@ -180,7 +180,41 @@ export struct AudioEffectsDialog {
       .fontSize(13)
       .fontColor(this.section === section ? $r('app.color.orange500') : $r('app.color.list_title'))
       .backgroundColor(this.section === section ? '#20FF8800' : Color.Transparent)
-      .onClick(() => this.switchSection(section))
+      .onClick(() => {
+        if (section !== this.section) {
+          this.contentScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+          this.switchSection(section);
+        }
+      })
+  }
+
+  @Builder
+  presetContent() {
+    this.presetRow(0, $r('app.string.audio_effects_off'))
+    Scroll() {
+      Row({ space: 8 }) {
+        Repeat(FAMILIES).each((item: RepeatItem<EffectFamily>) => {
+          if (this.supportsFamily(item.index)) {
+            Button(item.item.title, { type: ButtonType.Capsule })
+              .height(36)
+              .fontSize(13)
+              .fontColor(this.family === item.index ? $r('app.color.orange500') : $r('app.color.list_title'))
+              .backgroundColor(this.family === item.index ? '#20FF8800' : Color.Transparent)
+              .onClick(() => this.switchFamily(item.index))
+          }
+        }).key((f: EffectFamily) => f.first.toString())
+      }
+    }
+    .width('100%')
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+
+    Column({ space: 4 }) {
+      Repeat(this.visiblePresets).each((item: RepeatItem<EffectPreset>) => {
+        this.presetRow(item.item.id, item.item.label)
+      }).key((preset: EffectPreset) => preset.id.toString())
+    }
+    .width('100%')
   }
 
   build() {
@@ -209,72 +243,38 @@ export struct AudioEffectsDialog {
       }
       .width('100%')
 
-      if (this.section !== EffectSection.EQUALIZER) {
-        Text(this.subtitle())
-          .fontSize(13)
-          .fontColor($r('app.color.list_subtitle'))
-          .width('100%')
-          .constraintSize({ minHeight: 36 })
-      }
+      Scroll(this.contentScroller) {
+        Column({ space: 12 }) {
+          if (this.section !== EffectSection.EQUALIZER) {
+            Text(this.subtitle())
+              .fontSize(13)
+              .fontColor($r('app.color.list_subtitle'))
+              .width('100%')
+              .constraintSize({ minHeight: 36 })
+          }
 
-      if (this.equalizerOpened) {
-        Scroll() {
-          EqualizerDialog()
-        }
-        .width('100%')
-        .constraintSize({ maxHeight: 290 })
-        .scrollBar(BarState.Auto)
-        .visibility(this.section === EffectSection.EQUALIZER ? Visibility.Visible : Visibility.None)
-      }
+          if (this.equalizerOpened) {
+            EqualizerDialog()
+              .visibility(this.section === EffectSection.EQUALIZER ? Visibility.Visible : Visibility.None)
+          }
 
-      if (this.section === EffectSection.SEPARATION && this.supportsSeparation()) {
-        this.presetRow(0, $r('app.string.audio_effects_off'))
-        this.presetRow(AUDIO_EFFECT_ACCOMPANIMENT, $r('app.string.audio_separation_accompaniment'))
-        this.presetRow(AUDIO_EFFECT_VOCALS, $r('app.string.audio_separation_vocals'))
-      }
+          if (this.section === EffectSection.SEPARATION && this.supportsSeparation()) {
+            this.presetRow(0, $r('app.string.audio_effects_off'))
+            this.presetRow(AUDIO_EFFECT_ACCOMPANIMENT, $r('app.string.audio_separation_accompaniment'))
+            this.presetRow(AUDIO_EFFECT_VOCALS, $r('app.string.audio_separation_vocals'))
+          }
 
-      if (this.section === EffectSection.PRESETS && (this.support & AUDIO_EFFECT_PRESET_MASK) !== 0) {
-        this.presetRow(0, $r('app.string.audio_effects_off'))
-        Scroll() {
-          Row({ space: 8 }) {
-            Repeat(FAMILIES).each((item: RepeatItem<EffectFamily>) => {
-              if (this.supportsFamily(item.index)) {
-                Button(item.item.title, { type: ButtonType.Capsule })
-                  .height(36)
-                  .fontSize(13)
-                  .fontColor(this.family === item.index ? $r('app.color.orange500') : $r('app.color.list_title'))
-                  .backgroundColor(this.family === item.index ? '#20FF8800' : Color.Transparent)
-                  .onClick(() => this.switchFamily(item.index))
-              }
-            }).key((f: EffectFamily) => f.first.toString())
+          if (this.section === EffectSection.PRESETS && (this.support & AUDIO_EFFECT_PRESET_MASK) !== 0) {
+            this.presetContent()
           }
         }
         .width('100%')
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-
-        Scroll(this.presetScroller) {
-          Column({ space: 4 }) {
-            // The native preset ID and its label come from the same item,
-            // independent of the currently selected category and row index.
-            Repeat(this.visiblePresets).each((item: RepeatItem<EffectPreset>) => {
-              Button(item.item.label, { type: ButtonType.Normal })
-                .width('100%')
-                .height(42)
-                .borderRadius(10)
-                .fontSize(15)
-                .fontColor(this.selected === item.item.id ? $r('app.color.orange500') : $r('app.color.list_title'))
-                .backgroundColor(this.selected === item.item.id ? '#20FF8800' : Color.Transparent)
-                .onClick(() => this.selectPreset(item.item.id))
-            }).key((preset: EffectPreset) => preset.id.toString())
-          }
-          .width('100%')
-        }
-        .width('100%')
-        .height(180)
-        .align(Alignment.TopStart)
-        .scrollBar(BarState.Auto)
       }
+      .width('100%')
+      .layoutWeight(this.fillHeight ? 1 : 0)
+      .constraintSize({ maxHeight: this.fillHeight ? undefined : this.section === EffectSection.EQUALIZER ? 290 : 330 })
+      .align(Alignment.TopStart)
+      .scrollBar(BarState.Auto)
     }
     .width('100%')
     .padding({ left: 16, right: 16, top: 20, bottom: 20 })

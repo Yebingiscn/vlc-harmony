@@ -3,7 +3,7 @@ import { media } from '@kit.MediaKit';
 import { image } from '@kit.ImageKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { emitter } from '@kit.BasicServicesKit';
+import { BusinessError, emitter } from '@kit.BasicServicesKit';
 import { systemShare } from '@kit.ShareKit';
 import { AppContext } from './AppContext';
 import {
@@ -45,6 +45,7 @@ interface AudioMeta {
 /** 持久化存储 key:用户导入的音频轨道 JSON 数组。 */
 const KEY_AUDIO_LIBRARY: string = 'audio_library_persisted';
 const KEY_VIDEO_LIBRARY: string = 'video_library_persisted';
+const UNSUPPORTED_COVER_FORMAT: number = 5400106;
 
 /** 收藏条目持久化结构。 */
 interface FavItem {
@@ -111,6 +112,7 @@ export class MediaLibrary {
   private static scanning: boolean = false;
   private static scanPromise: Promise<void> | null = null;
   private static libLock: Promise<void> = Promise.resolve();
+  private static artworkJobs: Map<string, Promise<string>> = new Map();
   private static readonly KEY_STORAGE_FILES = 'browser_storage_files';
   private static storageItems: SheetItem[] = [];
   private static readonly KEY_FAVORITES: string = 'browser_favorites';
@@ -430,33 +432,26 @@ export class MediaLibrary {
     try {
       const arr: FavItem[] = JSON.parse(raw) as FavItem[];
       const items: SheetItem[] = [];
+      let artworkChanged: boolean = false;
       for (const item of arr) {
         if (!(await DocumentPermission.activate(item.uri))) {
           continue;
         }
         const icon: Resource = item.iconType === 'video' ? $r('app.media.ic_video') : $r('app.media.ic_song');
         let artworkPath = item.artworkPath || '';
-        // 旧数据可能没有 artworkPath,尝试从已有沙箱文件中提取。
-        if (artworkPath.length === 0 && item.iconType === 'audio' && item.uri.length > 0) {
-          try {
-            const meta = await MediaLibrary.parseFileMeta(item.uri);
-            artworkPath = meta.artworkPath;
-            if (artworkPath.length > 0) {
-              HILog(`loadStorageFiles: extracted artwork for "${item.title}": ${artworkPath}`);
-            }
-          } catch (e) {
-            // extraction failed, keep empty
+        if (item.iconType === 'audio' && item.uri.length > 0) {
+          artworkPath = MediaLibrary.cachedEmbeddedArtwork(item.uri, artworkPath) ??
+            (await MediaLibrary.readAudioMetadata(item.uri, true))?.artworkPath ?? '';
+          if (artworkPath !== (item.artworkPath || '')) {
+            item.artworkPath = artworkPath;
+            artworkChanged = true;
           }
         }
         items.push(new SheetItem(item.title, item.subtitle, icon, item.uri, artworkPath));
       }
       MediaLibrary.storageItems = items;
-      // 如果旧数据补全了封面,回写到 prefs 避免下次启动再重复提取。
-      const hasNewArtwork = items.some(
-        (s: SheetItem) => s.artworkPath.length > 0 && !arr.find((f: FavItem) => f.title === s.title)?.artworkPath);
-      if (hasNewArtwork) {
-        await MediaLibrary.saveStorageItemsToPrefs();
-        HILog('loadStorageFiles: saved re-extracted artwork to prefs');
+      if (artworkChanged) {
+        await Settings.tryPut(MediaLibrary.KEY_STORAGE_FILES, JSON.stringify(arr));
       }
     } catch (e) {
       MediaLibrary.storageItems = [];
@@ -1288,6 +1283,145 @@ export class MediaLibrary {
     }
   }
 
+  private static embeddedArtworkCacheBase(filePath: string): string {
+    const source = MediaLibrary.normalizePath(filePath);
+    return `${AppContext.get().cacheDir}/album_${MediaLibrary.hashCode(source)}`;
+  }
+
+  private static artworkSourceVersion(filePath: string, fd?: number): string {
+    try {
+      let stat: fs.Stat;
+      if (fd !== undefined) {
+        stat = fs.statSync(fd);
+      } else {
+        try {
+          stat = fs.statSync(filePath);
+        } catch (_error) {
+          const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+          try {
+            stat = fs.statSync(file.fd);
+          } finally {
+            fs.closeSync(file);
+          }
+        }
+      }
+      return `${encodeURIComponent(MediaLibrary.normalizePath(filePath))}\n${stat.size}\n${stat.mtime}`;
+    } catch (_error) {
+      return '';
+    }
+  }
+
+  /** undefined 表示需要提取；空字符串表示当前源文件已检查过且没有可用封面。 */
+  private static cachedEmbeddedArtwork(filePath: string, savedArtwork: string = '', fd?: number): string | undefined {
+    const base = MediaLibrary.embeddedArtworkCacheBase(filePath);
+    const artwork = `file://${base}.jpg`;
+    let record: string;
+    try {
+      record = fs.readTextSync(`${base}.artwork`);
+    } catch (_error) {
+      if (MediaLibrary.artworkExists(savedArtwork)) {
+        return savedArtwork;
+      }
+      if (MediaLibrary.artworkExists(artwork)) {
+        return artwork;
+      }
+      const legacy = `file://${AppContext.get().cacheDir}/album_${MediaLibrary.hashCode(filePath)}.jpg`;
+      return legacy !== artwork && MediaLibrary.artworkExists(legacy) ? legacy : undefined;
+    }
+    const version = MediaLibrary.artworkSourceVersion(filePath, fd);
+    if (version.length === 0) {
+      // 部分文件提供方无法读取修改时间，保留已有封面，空结果仍可重试。
+      return MediaLibrary.artworkExists(savedArtwork) ? savedArtwork :
+        (MediaLibrary.artworkExists(artwork) ? artwork : undefined);
+    }
+    if (record === `missing\n${version}`) {
+      return '';
+    }
+    return record === `cover\n${version}` && MediaLibrary.artworkExists(artwork) ? artwork : undefined;
+  }
+
+  private static writeArtworkCache(path: string, data: ArrayBuffer | string): void {
+    const pendingPath = `${path}.tmp`;
+    const file = fs.openSync(pendingPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      const size = typeof data === 'string' ? data.length : data.byteLength;
+      if (fs.writeSync(file.fd, data) !== size || size === 0) {
+        throw new Error('Incomplete artwork cache write');
+      }
+    } finally {
+      fs.closeSync(file);
+    }
+    fs.renameSync(pendingPath, path);
+  }
+
+  private static saveArtworkResult(base: string, version: string, hasCover: boolean): void {
+    if (version.length > 0) {
+      try {
+        MediaLibrary.writeArtworkCache(`${base}.artwork`, `${hasCover ? 'cover' : 'missing'}\n${version}`);
+      } catch (e) {
+        HILog(`[art] could not cache extraction result: ${String(e)}`);
+      }
+    }
+  }
+
+  private static async extractEmbeddedArtwork(filePath: string, fd: number,
+    extractor: media.AVMetadataExtractor): Promise<string> {
+    const cached = MediaLibrary.cachedEmbeddedArtwork(filePath, '', fd);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const version = MediaLibrary.artworkSourceVersion(filePath, fd);
+    const key = version || MediaLibrary.normalizePath(filePath);
+    const pending = MediaLibrary.artworkJobs.get(key);
+    if (pending !== undefined) {
+      return pending;
+    }
+    const job = MediaLibrary.fetchEmbeddedArtwork(filePath, version, extractor);
+    MediaLibrary.artworkJobs.set(key, job);
+    try {
+      return await job;
+    } finally {
+      MediaLibrary.artworkJobs.delete(key);
+    }
+  }
+
+  private static async fetchEmbeddedArtwork(filePath: string, version: string,
+    extractor: media.AVMetadataExtractor): Promise<string> {
+    const base = MediaLibrary.embeddedArtworkCacheBase(filePath);
+    let pixelMap: image.PixelMap;
+    try {
+      HILog(`[art] fetching album cover for ${filePath}...`);
+      pixelMap = await extractor.fetchAlbumCover();
+    } catch (e) {
+      if ((e as BusinessError).code === UNSUPPORTED_COVER_FORMAT) {
+        MediaLibrary.saveArtworkResult(base, version, false);
+      }
+      HILog(`[art] FAILED: ${(e as Error).message ?? String(e)}`);
+      return '';
+    }
+    if (!pixelMap) {
+      MediaLibrary.saveArtworkResult(base, version, false);
+      return '';
+    }
+    try {
+      const packer = image.createImagePacker();
+      try {
+        const options: image.PackingOption = { format: 'image/jpeg', quality: 80 };
+        const buffer = await packer.packToData(pixelMap, options);
+        MediaLibrary.writeArtworkCache(`${base}.jpg`, buffer);
+        MediaLibrary.saveArtworkResult(base, version, true);
+        return `file://${base}.jpg`;
+      } finally {
+        await packer.release();
+      }
+    } catch (e) {
+      HILog(`[art] could not cache cover: ${(e as Error).message ?? String(e)}`);
+      return '';
+    } finally {
+      await pixelMap.release();
+    }
+  }
+
   /**
    * 从视频 1 秒附近的同步帧生成缩略图。
    * 视频只保存源文件 URI；生成的 JPEG 位于应用缓存目录，不复制视频本体。
@@ -1383,33 +1517,7 @@ export class MediaLibrary {
         file = null;
         return result;
       }
-      // 提取专辑封面并缓存到本地(修复:file 保持打开)。
-      try {
-        HILog(`[art] fetching album cover for ${filePath}...`);
-        const pixelMap = await extractor.fetchAlbumCover();
-        HILog(`[art] pixelMap obtained: ${pixelMap !== null && pixelMap !== undefined ? 'yes' : 'null'}`);
-        if (pixelMap !== null && pixelMap !== undefined) {
-          const cacheName = `album_${MediaLibrary.hashCode(filePath)}.jpg`;
-          const cacheDir = AppContext.get().cacheDir;
-          const cachePath = `${cacheDir}/${cacheName}`;
-          HILog(`[art] saving to ${cachePath}`);
-          const packer = image.createImagePacker();
-          const packOpts: image.PackingOption = { format: 'image/jpeg', quality: 80 };
-          const buffer = await packer.packToData(pixelMap, packOpts);
-          HILog(`[art] packed ${buffer.byteLength} bytes`);
-          const outFile = fs.openSync(cachePath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
-          fs.writeSync(outFile.fd, buffer);
-          fs.closeSync(outFile);
-          packer.release();
-          pixelMap.release();
-          result.artworkPath = `file://${cachePath}`;
-          HILog(`[art] DONE: ${result.artworkPath}`);
-        } else {
-          HILog(`[art] pixelMap is null — no cover in this file`);
-        }
-      } catch (e) {
-        HILog(`[art] FAILED: ${(e as Error).message ?? String(e)}`);
-      }
+      result.artworkPath = await MediaLibrary.extractEmbeddedArtwork(filePath, file.fd, extractor);
       // ★ 在 album cover 提取完成后才关闭文件。
       fs.closeSync(file);
       file = null;
@@ -1692,29 +1800,22 @@ export class MediaLibrary {
         t.trackNumber = item.trackNumber;
         t.year = item.year;
         t.length = item.length;
-        t.artworkPath = item.artworkPath ?? '';
+        const storedArtwork: string = item.artworkPath ?? '';
+        let artwork = MediaLibrary.cachedEmbeddedArtwork(item.uri, storedArtwork);
         const needsOwner = t.albumArtistName === undefined && splitAlbums.has(audioTagKey(t.albumName));
-        if (!MediaLibrary.artworkExists(t.artworkPath)) {
-          // 与视频库一致：缓存被清理后重新提取内嵌封面，不保留失效路径。
-          const meta: AudioMeta = await MediaLibrary.parseFileMeta(item.uri);
-          const restoredArtwork: string = MediaLibrary.artworkExists(meta.artworkPath) ? meta.artworkPath : '';
-          if (t.artworkPath !== restoredArtwork) {
-            item.artworkPath = restoredArtwork;
-            persistedDataChanged = true;
-          }
-          t.artworkPath = restoredArtwork;
-          if (needsOwner && meta.albumArtist.length > 0) {
+        if (artwork === undefined || needsOwner) {
+          const meta = await MediaLibrary.readAudioMetadata(item.uri, artwork === undefined);
+          artwork = artwork ?? meta?.artworkPath;
+          if (needsOwner && meta !== null) {
             t.albumArtistName = meta.albumArtist;
             item.albumArtistName = meta.albumArtist;
             persistedDataChanged = true;
           }
-        } else if (needsOwner) {
-          const meta = await MediaLibrary.readAudioMetadata(item.uri, false);
-          if (meta !== null) {
-            t.albumArtistName = meta.albumArtist;
-            item.albumArtistName = meta.albumArtist;
-            persistedDataChanged = true;
-          }
+        }
+        t.artworkPath = artwork ?? '';
+        if (storedArtwork !== t.artworkPath) {
+          item.artworkPath = t.artworkPath;
+          persistedDataChanged = true;
         }
         t.displayName = title;
         t.filePath = item.uri;
