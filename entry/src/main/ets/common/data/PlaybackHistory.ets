@@ -19,7 +19,7 @@ interface PersistedPlaybackHistoryEntry {
   kind?: PlaybackHistoryKind;
 }
 
-const AUDIO_EXTENSIONS: string[] = ['.mp3', '.flac', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
+const AUDIO_EXTENSIONS: string[] = ['.mp3', '.flac', '.av3a', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
 
 type PlaybackHistoryListener = (entries: PlaybackHistoryEntry[]) => void;
 

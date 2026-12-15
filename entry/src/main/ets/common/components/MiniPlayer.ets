@@ -5,7 +5,7 @@ import { MiniPlayerDrag } from '../data/MiniPlayerDrag';
 import { MiniPlayerLyrics } from '../data/MiniPlayerLyrics';
 import { curves } from '@kit.ArkUI';
 
-const AUDIO_EXTS = ['.mp3', '.flac', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
+const AUDIO_EXTS = ['.mp3', '.flac', '.av3a', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
 const MINI_PLAYER_HEIGHT: number = 64;
 
 @ObservedV2

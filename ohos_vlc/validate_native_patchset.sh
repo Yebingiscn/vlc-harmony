@@ -112,6 +112,7 @@ git -C "$WORK_DIR/vlc" apply --check "$ROOT_DIR/patches/0032-vlc-ohaudiosuite-ef
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0032-vlc-ohaudiosuite-effects.patch"
 git -C "$WORK_DIR/vlc" apply --check "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch"
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch"
+git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0034-vlc-av3a-vivid.patch"
 cp "$ROOT_DIR/audio/ohos_audio_effects.c" "$ROOT_DIR/audio/ohos_audio_effects.h" "$WORK_DIR/vlc/modules/audio_output/"
 grep -Fq 'libvlc_media_player_set_ohos_audio_effect' "$WORK_DIR/vlc/lib/libvlc.sym"
 grep -Fxq 'libvlc_media_player_get_ohos_audio_effect_max_preset' "$WORK_DIR/vlc/lib/libvlc.sym"
@@ -253,6 +254,7 @@ fetch_with_retry "$WORK_DIR/ohcodec-patches" --depth=1 origin "$OHCODEC_PATCH_CO
 git -C "$WORK_DIR/ohcodec-patches" checkout --quiet --detach "$OHCODEC_PATCH_COMMIT"
 test "$(git -C "$WORK_DIR/ohcodec-patches" rev-parse HEAD)" = "$OHCODEC_PATCH_COMMIT"
 
+git -C "$WORK_DIR/ffmpeg" apply "$ROOT_DIR/patches/0021-ffmpeg-av3a-vivid.patch"
 for patch_name in \
     0002-ffmpeg-support-OHCodec-zero-copy-decode.patch \
     0003-ffmpeg-tune-OHCodec-decoder-frame-rate.patch \
@@ -322,6 +324,7 @@ grep -q 'libvlc_media_player_set_ohos_video_vrr_allowed' "$WORK_DIR/vlc/lib/libv
 grep -q 'ohcodec-video-vrr-allowed' "$WORK_DIR/vlc/modules/codec/avcodec/video.c"
 
 node "$ROOT_DIR/test_codec_policy.cjs" "$WORK_DIR/ffmpeg" clang "$WORK_DIR/policy-test"
+node "$ROOT_DIR/test_audio_vivid.cjs" "$WORK_DIR/vlc" clang "$WORK_DIR/vivid-test"
 node "$ROOT_DIR/test_audio_effects.cjs" clang "$WORK_DIR/audio-effects-test"
 
 echo "Native VLC/FFmpeg patch preflight passed."

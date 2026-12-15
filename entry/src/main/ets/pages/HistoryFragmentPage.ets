@@ -541,7 +541,7 @@ export struct HistoryFragmentPage {
     PlaybackService.playList(queue, 0, true);
     const first = entries[0];
     const lower = first.uri.toLowerCase();
-    const audioExts = ['.mp3', '.flac', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
+    const audioExts = ['.mp3', '.flac', '.av3a', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
     if (audioExts.some(e => lower.endsWith(e))) {
       NavController.push('AudioPlayer');
     } else {

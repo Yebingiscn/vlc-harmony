@@ -1,0 +1,655 @@
+diff --git a/include/vlc_aout.h b/include/vlc_aout.h
+index 5025c70..0b879b4 100644
+--- a/include/vlc_aout.h
++++ b/include/vlc_aout.h
+@@ -73,6 +73,15 @@
+ #define AOUT_FMT_LINEAR( p_format ) \
+     (aout_BitsPerSample((p_format)->i_format) != 0)
+ 
++/* Private non-linear block: header, packed S16 samples, then metadata. */
++typedef struct
++{
++    uint64_t layout;
++    uint32_t pcm_bytes;
++    uint32_t metadata_bytes;
++    float speed;
++} vlc_vivid_frame_t;
++
+ #define VLC_CODEC_SPDIFL VLC_FOURCC('s','p','d','i')
+ #define VLC_CODEC_SPDIFB VLC_FOURCC('s','p','d','b')
+ 
+diff --git a/include/vlc_fourcc.h b/include/vlc_fourcc.h
+index e0c6d67..1a0da9f 100644
+--- a/include/vlc_fourcc.h
++++ b/include/vlc_fourcc.h
+@@ -440,6 +440,8 @@
+ #define VLC_CODEC_TRUEHD                     VLC_FOURCC('t','r','h','d')
+ #define VLC_CODEC_DVAUDIO                    VLC_FOURCC('d','v','a','u')
+ #define VLC_CODEC_SPEEX                      VLC_FOURCC('s','p','x',' ')
++#define VLC_CODEC_AV3A VLC_FOURCC('a','v','3','a')
++#define VLC_CODEC_VIVID VLC_FOURCC('v','i','v','d')
+ #define VLC_CODEC_OPUS                       VLC_FOURCC('O','p','u','s')
+ #define VLC_CODEC_VORBIS                     VLC_FOURCC('v','o','r','b')
+ #define VLC_CODEC_MACE3                      VLC_FOURCC('M','A','C','3')
+diff --git a/modules/audio_output/audiounit_ohos.c b/modules/audio_output/audiounit_ohos.c
+index d7d95c6..779883c 100644
+--- a/modules/audio_output/audiounit_ohos.c
++++ b/modules/audio_output/audiounit_ohos.c
+@@ -100,7 +100,14 @@ typedef struct {
+ } audio_delay_stats_t;
+ 
+ // OpenHarmony audio output module private data structure
++#define VIVID_SLOTS 8
+ struct aout_sys_t {
++    bool vivid;
++    bool vivid_failed;
++    uint64_t vivid_layout;
++    float vivid_speed;
++    block_t *vivid_frames[VIVID_SLOTS];
++    unsigned vivid_head, vivid_count;
+     // OpenHarmony Audio Renderer handle
+     OH_AudioRenderer *p_renderer;
+     OH_AudioStreamBuilder *builder;
+@@ -498,6 +505,11 @@ static int VolumeSet(audio_output_t *p_aout, float f_volume)
+ {
+     aout_sys_t *p_sys = p_aout->sys;
+ 
++    if (!p_sys->p_renderer && p_sys->vivid) {
++        p_sys->volume = __MAX(0.f, __MIN(f_volume, 1.f));
++        aout_VolumeReport(p_aout, p_sys->volume);
++        return VLC_SUCCESS;
++    }
+     if (!p_sys->p_renderer) {
+         return VLC_EGENERIC;
+     }
+@@ -607,12 +619,154 @@ static int RestartRenderer(audio_output_t *p_aout)
+     return VLC_SUCCESS;
+ }
+ 
++/* Keep each object bed and its metadata in one owned block. Consumed slots
++ * are reclaimed on the producer thread, never on the device callback. */
++static int32_t WriteVivid(OH_AudioRenderer *renderer, void *opaque, void *audio,
++                          int32_t bytes, void *metadata, int32_t capacity)
++{
++    VLC_UNUSED(renderer);
++    aout_sys_t *sys = opaque;
++    audio_queue_t *q = &sys->queue;
++    if (vlc_mutex_trylock(&q->lock))
++        return -1;
++    int result = -1;
++    if (sys->vivid_count && !sys->vivid_failed) {
++        block_t *b = sys->vivid_frames[sys->vivid_head];
++        const vlc_vivid_frame_t *h = (const void *)b->p_buffer;
++        if (audio && metadata && bytes > 0 && capacity > 0 &&
++            h->pcm_bytes == (uint32_t)bytes && h->metadata_bytes <= (uint32_t)capacity) {
++            memcpy(audio, h + 1, bytes);
++            memcpy(metadata, b->p_buffer + sizeof(*h) + bytes, h->metadata_bytes);
++            memset((uint8_t *)metadata + h->metadata_bytes, 0, capacity - h->metadata_bytes);
++            q->total_size -= bytes;
++            q->submitted_bytes += bytes;
++            q->submitted_until = __MAX(mdate(), q->submitted_until) + b->i_length;
++            sys->vivid_head = (sys->vivid_head + 1) % VIVID_SLOTS;
++            sys->vivid_count--;
++            result = 0;
++        } else
++            sys->vivid_failed = true;
++        vlc_cond_signal(&q->writable);
++    }
++    vlc_mutex_unlock(&q->lock);
++    return result;
++}
++
++static void ClearVivid(aout_sys_t *sys)
++{
++    audio_queue_t *q = &sys->queue;
++    vlc_mutex_lock(&q->lock);
++    for (unsigned i = 0; i < VIVID_SLOTS; ++i) {
++        if (sys->vivid_frames[i])
++            block_Release(sys->vivid_frames[i]);
++        sys->vivid_frames[i] = NULL;
++    }
++    sys->vivid_count = sys->vivid_head = 0;
++    q->total_size = 0;
++    q->submitted_until = 0;
++    vlc_mutex_unlock(&q->lock);
++}
++
++static bool OpenVivid(audio_output_t *aout, uint64_t layout)
++{
++    aout_sys_t *sys = aout->sys;
++    OH_AudioStreamBuilder *b = NULL;
++    OH_AudioRenderer *r = NULL;
++    OH_AudioStream_Result err;
++#define VIVID_SET(call) do { err = (call); if (err != AUDIOSTREAM_SUCCESS) goto fail; } while (0)
++    VIVID_SET(OH_AudioStreamBuilder_Create(&b, AUDIOSTREAM_TYPE_RENDERER));
++    VIVID_SET(OH_AudioStreamBuilder_SetSamplingRate(b, sys->sample_rate));
++    VIVID_SET(OH_AudioStreamBuilder_SetChannelCount(b, sys->channels));
++    VIVID_SET(OH_AudioStreamBuilder_SetChannelLayout(b, layout));
++    VIVID_SET(OH_AudioStreamBuilder_SetSampleFormat(b, AUDIOSTREAM_SAMPLE_S16LE));
++    VIVID_SET(OH_AudioStreamBuilder_SetEncodingType(b, AUDIOSTREAM_ENCODING_TYPE_AUDIOVIVID));
++    VIVID_SET(OH_AudioStreamBuilder_SetRendererInfo(b, AUDIOSTREAM_USAGE_MOVIE));
++    VIVID_SET(OH_AudioStreamBuilder_SetWriteDataWithMetadataCallback(b, WriteVivid, sys));
++    VIVID_SET(OH_AudioStreamBuilder_GenerateRenderer(b, &r));
++    VIVID_SET(OH_AudioRenderer_SetVolume(r, sys->mute ? 0.f : sys->volume));
++    VIVID_SET(OH_AudioRenderer_Start(r));
++#undef VIVID_SET
++    OH_AudioStreamBuilder_Destroy(b);
++    sys->p_renderer = r;
++    sys->vivid_layout = layout;
++    sys->vivid_speed = 1.f;
++    sys->is_playing = sys->is_initialized = true;
++    ResetRendererClock(sys, false);
++    StartRendererClock(aout);
++    msg_Info(aout, "Audio Vivid native output %u Hz, %u channels", sys->sample_rate, sys->channels);
++    return true;
++fail:
++    if (r)
++        OH_AudioRenderer_Release(r);
++    if (b)
++        OH_AudioStreamBuilder_Destroy(b);
++    msg_Err(aout, "Audio Vivid renderer unavailable (%d)", err);
++    return false;
++}
++
++static void PlayVivid(audio_output_t *aout, block_t *b)
++{
++    aout_sys_t *sys = aout->sys;
++    audio_queue_t *q = &sys->queue;
++    const vlc_vivid_frame_t *h = (const void *)b->p_buffer;
++    if (b->i_buffer < sizeof(*h) || !h->layout || !h->metadata_bytes ||
++        h->metadata_bytes > 65536 || h->pcm_bytes != b->i_nb_samples * sys->channels * 2 ||
++        b->i_buffer != sizeof(*h) + h->pcm_bytes + h->metadata_bytes)
++        goto drop;
++    if (sys->p_renderer && h->layout != sys->vivid_layout) {
++        StopRendererClock(sys);
++        OH_AudioRenderer_Stop(sys->p_renderer);
++        OH_AudioRenderer_Release(sys->p_renderer);
++        sys->p_renderer = NULL;
++        ClearVivid(sys);
++    }
++    if (!sys->p_renderer && !OpenVivid(aout, h->layout))
++        goto drop;
++    if (h->speed != sys->vivid_speed) {
++        if (OH_AudioRenderer_SetSpeed(sys->p_renderer, h->speed) != AUDIOSTREAM_SUCCESS) {
++            msg_Err(aout, "Unsupported Audio Vivid speed %f", h->speed);
++            goto drop;
++        }
++        sys->vivid_speed = h->speed;
++    }
++    vlc_tick_t deadline = mdate() + VLC_TICK_FROM_MS(250);
++    vlc_mutex_lock(&q->lock);
++    while (sys->vivid_count == VIVID_SLOTS && !sys->vivid_failed &&
++           !vlc_cond_timedwait(&q->writable, &q->lock, deadline))
++        ;
++    if (sys->vivid_failed || sys->vivid_count == VIVID_SLOTS) {
++        vlc_mutex_unlock(&q->lock);
++        msg_Err(aout, "Audio Vivid renderer stalled or rejected frame dimensions");
++        goto drop;
++    }
++    unsigned slot = (sys->vivid_head + sys->vivid_count++) % VIVID_SLOTS;
++    block_t *old = sys->vivid_frames[slot];
++    sys->vivid_frames[slot] = b;
++    q->total_size += h->pcm_bytes;
++    sys->flushed_since_play = false;
++    vlc_mutex_unlock(&q->lock);
++    if (old)
++        block_Release(old);
++    return;
++drop:
++    block_Release(b);
++}
++
+ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+ {
+     msg_Info(p_aout, "Starting OpenHarmony audio output");
+     aout_sys_t *p_sys = p_aout->sys;
+ 
+     StopRendererClock(p_sys);
++    p_sys->vivid = p_fmt->i_format == VLC_CODEC_VIVID;
++    if (p_sys->vivid) {
++        p_sys->vivid_failed = false;
++        p_sys->sample_rate = p_fmt->i_rate;
++        p_sys->channels = p_fmt->i_channels;
++        p_sys->queue.bytes_per_second = p_fmt->i_rate * p_fmt->i_channels * 2;
++        /* Native layout only becomes available with the first decoded frame. */
++        return VLC_SUCCESS;
++    }
+     // Clearing the resources
+     if (p_sys->p_renderer) {
+         OH_AudioRenderer_Stop(p_sys->p_renderer);
+@@ -775,7 +929,8 @@ static void Stop(audio_output_t *p_aout)
+ 
+     StopRendererClock(p_sys);
+     p_sys->is_playing = false;
+-    audio_queue_clear(&p_sys->queue);
++    if (!p_sys->vivid)
++        audio_queue_clear(&p_sys->queue);
+     ResetEffects(p_aout);
+ 
+     if (p_sys->p_renderer) {
+@@ -789,6 +944,10 @@ static void Stop(audio_output_t *p_aout)
+         p_sys->builder = NULL;
+     }
+ 
++    if (p_sys->vivid) {
++        ClearVivid(p_sys);
++        p_sys->vivid = false;
++    }
+     p_sys->is_initialized = false;
+ 
+     msg_Info(p_aout, "Audio output stopped completely");
+@@ -810,6 +969,10 @@ static void Play(audio_output_t *p_aout, block_t *p_block)
+ {
+     aout_sys_t *p_sys = p_aout->sys;
+ 
++    if (p_sys->vivid) {
++        PlayVivid(p_aout, p_block);
++        return;
++    }
+     if (!p_sys->is_initialized || !p_sys->p_renderer) {
+         if (RestartRenderer(p_aout) != VLC_SUCCESS) {
+             if (p_block) {
+@@ -867,11 +1030,15 @@ static void Flush(audio_output_t *p_aout, bool wait)
+ {
+     aout_sys_t *p_sys = p_aout->sys;
+ 
+-    if (wait && p_sys->suite && p_sys->p_renderer && p_sys->is_playing) {
++    if (p_sys->vivid && (!wait || !p_sys->is_playing))
++        ClearVivid(p_sys);
++    if (wait && (p_sys->suite || p_sys->vivid) && p_sys->p_renderer && p_sys->is_playing) {
+         /* Decoder drain is not a seek: play any PCM held for lookahead.
+          * The remainder is dry because no more input will arrive. */
+-        QueueDryEffectTail(p_aout);
+-        ResetEffects(p_aout);
++        if (!p_sys->vivid) {
++            QueueDryEffectTail(p_aout);
++            ResetEffects(p_aout);
++        }
+         audio_queue_t *q = &p_sys->queue;
+         const vlc_tick_t deadline = mdate() + VLC_TICK_FROM_MS(500);
+         vlc_mutex_lock(&q->lock);
+@@ -1029,6 +1196,11 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+     }
+ 
+     // total delay
++    if (p_sys->vivid) {
++        queue_delay /= p_sys->vivid_speed;
++        if (clock_valid)
++            hardware_delay /= p_sys->vivid_speed;
++    }
+     vlc_tick_t total_delay = queue_delay + hardware_delay;
+ 
+     if (total_delay < 0) {
+diff --git a/modules/codec/avcodec/audio.c b/modules/codec/avcodec/audio.c
+index eba2730..fec1c56 100644
+--- a/modules/codec/avcodec/audio.c
++++ b/modules/codec/avcodec/audio.c
+@@ -34,6 +34,8 @@
+ #include <vlc_common.h>
+ #include <vlc_aout.h>
+ #include <vlc_codec.h>
++#include <vlc_block_helper.h>
++#include <libavutil/audio_vivid.h>
+ #include <vlc_avcodec.h>
+ 
+ #include "avcodec.h"
+@@ -57,6 +59,9 @@
+ struct decoder_sys_t
+ {
+     AVCodecContext *p_context;
++    block_bytestream_t vivid_input;
++    AVCodecParserContext *vivid_parser;
++    AVCodecContext *vivid_header;
+     const AVCodec  *p_codec;
+ 
+     /*
+@@ -248,6 +253,10 @@ void EndAudioDec( vlc_object_t *obj )
+     decoder_sys_t *sys = p_dec->p_sys;
+     AVCodecContext *ctx = sys->p_context;
+ 
++    block_BytestreamRelease( &sys->vivid_input );
++    if( sys->vivid_parser )
++        av_parser_close( sys->vivid_parser );
++    avcodec_free_context( &sys->vivid_header );
+     avcodec_free_context( &ctx );
+     free( sys );
+ }
+@@ -277,11 +286,25 @@ int InitAudioDec( vlc_object_t *obj )
+     p_sys->p_context = avctx;
+     p_sys->p_codec = codec;
+ 
++    block_BytestreamInit( &p_sys->vivid_input );
++    p_sys->vivid_parser = NULL;
++    p_sys->vivid_header = NULL;
+     // Initialize decoder extradata
+     InitDecoderConfig( p_dec, avctx );
+ 
+     /* ***** Open the codec ***** */
+-    if( OpenAudioCodec( p_dec ) < 0 )
++    if( codec->id == AV_CODEC_ID_AVS3DA )
++    {
++        /* TS and MP4 sample entries may not describe the object channels. */
++        p_sys->vivid_parser = av_parser_init( codec->id );
++        p_sys->vivid_header = avcodec_alloc_context3( codec );
++        if( !p_sys->vivid_parser || !p_sys->vivid_header )
++        {
++            EndAudioDec( obj );
++            return VLC_EGENERIC;
++        }
++    }
++    else if( OpenAudioCodec( p_dec ) < 0 )
+     {
+         free( p_sys );
+         avcodec_free_context( &avctx );
+@@ -324,6 +347,7 @@ static void Flush( decoder_t *p_dec )
+     decoder_sys_t *p_sys = p_dec->p_sys;
+     AVCodecContext *ctx = p_sys->p_context;
+ 
++    block_BytestreamEmpty( &p_sys->vivid_input );
+     if( avcodec_is_open( ctx ) )
+         avcodec_flush_buffers( ctx );
+     date_Set( &p_sys->end_date, VLC_TICK_INVALID );
+@@ -419,6 +443,8 @@ static int DecodeBlock( decoder_t *p_dec, block_t **pp_block )
+                 goto end;
+             pkt->data = p_block->p_buffer;
+             pkt->size = p_block->i_buffer;
++            if( p_sys->vivid_parser && p_block->i_pts > VLC_TICK_INVALID )
++                pkt->pts = p_block->i_pts;
+             ret = avcodec_send_packet( ctx, pkt );
+             av_packet_free(&pkt);
+             if( ret == 0 ) /* Block has been consumed */
+@@ -477,8 +503,11 @@ static int DecodeBlock( decoder_t *p_dec, block_t **pp_block )
+                     memset( p_converted->p_buffer, 0, p_converted->i_buffer );
+                     p_sys->i_reject_count--;
+                 }
+-                p_converted->i_buffer = p_converted->i_nb_samples
+-                                      * p_dec->fmt_out.audio.i_bytes_per_frame;
++                if( !p_sys->vivid_parser )
++                    p_converted->i_buffer = p_converted->i_nb_samples
++                                          * p_dec->fmt_out.audio.i_bytes_per_frame;
++                else if( p_converted->i_pts > VLC_TICK_INVALID )
++                    date_Set( &p_sys->end_date, p_converted->i_pts );
+                 p_converted->i_pts = date_Get( &p_sys->end_date );
+                 p_converted->i_length = date_Increment( &p_sys->end_date,
+                                                       p_converted->i_nb_samples ) - p_converted->i_pts;
+@@ -518,7 +547,7 @@ drop:
+     return (b_error) ? VLCDEC_ECRITICAL : VLCDEC_SUCCESS;
+ }
+ 
+-static int DecodeAudio( decoder_t *p_dec, block_t *p_block )
++static int DecodePacket( decoder_t *p_dec, block_t *p_block )
+ {
+     block_t **pp_block = p_block ? &p_block : NULL;
+     int i_ret;
+@@ -531,12 +560,117 @@ static int DecodeAudio( decoder_t *p_dec, block_t *p_block )
+     return i_ret;
+ }
+ 
++/* A PES may contain a partial frame or multiple access units. The FFmpeg
++ * AV3A parser reads parameters only, so delimit packets before OH_AudioCodec. */
++static int DecodeAudio( decoder_t *dec, block_t *in )
++{
++    decoder_sys_t *sys = dec->p_sys;
++    if( !sys->vivid_parser )
++        return DecodePacket( dec, in );
++
++    block_bytestream_t *bs = &sys->vivid_input;
++    AVCodecContext *ctx = sys->p_context, *hdr = sys->vivid_header;
++    if( !in )
++    {
++        block_BytestreamEmpty( bs );
++        return avcodec_is_open( ctx ) ? DecodePacket( dec, NULL ) : VLCDEC_SUCCESS;
++    }
++    if( in->i_flags & (BLOCK_FLAG_DISCONTINUITY | BLOCK_FLAG_CORRUPTED) )
++        Flush( dec );
++    if( in->i_flags & BLOCK_FLAG_CORRUPTED )
++    {
++        block_Release( in );
++        return VLCDEC_SUCCESS;
++    }
++    block_BytestreamPush( bs, in );
++    uint8_t header[16 + AV_INPUT_BUFFER_PADDING_SIZE] = {0};
++    while( block_PeekBytes( bs, header, 16 ) == VLC_SUCCESS )
++    {
++        uint8_t *parsed;
++        int len = 0;
++        if( header[0] == 0xff && header[1] == 0xf2 )
++            av_parser_parse2( sys->vivid_parser, hdr, &parsed, &len, header, 16,
++                              AV_NOPTS_VALUE, AV_NOPTS_VALUE, -1 );
++        if( len <= 0 || hdr->sample_rate < 4000 || hdr->bit_rate <= 0 ||
++            hdr->ch_layout.nb_channels < 1 || hdr->ch_layout.nb_channels > 32 )
++        {
++            block_SkipByte( bs );
++            block_BytestreamFlush( bs );
++            continue;
++        }
++        int64_t bits = hdr->bit_rate * 1024;
++        /* Match the raw demuxer's special rounding at 44.1 kHz. */
++        bits = (bits + (hdr->sample_rate == 44100 ? 0 : hdr->sample_rate - 1))
++               / hdr->sample_rate;
++        size_t bytes = (bits + 7) / 8;
++        if( bytes < 16 || bytes > 1048576 )
++            return VLCDEC_ECRITICAL;
++        if( block_BytestreamRemaining( bs ) < bytes )
++            break;
++        if( !avcodec_is_open( ctx ) )
++        {
++            ctx->sample_rate = hdr->sample_rate;
++            ctx->bit_rate = hdr->bit_rate;
++            ctx->pkt_timebase = AV_TIME_BASE_Q;
++            av_channel_layout_default( &ctx->ch_layout, hdr->ch_layout.nb_channels );
++            if( ffmpeg_OpenCodec( dec, ctx, sys->p_codec ) < 0 )
++                return VLCDEC_ECRITICAL;
++            date_Init( &sys->end_date, ctx->sample_rate, 1 );
++        }
++        block_t *packet = block_Alloc( bytes );
++        if( !packet )
++            return VLCDEC_ECRITICAL;
++        packet->i_pts = bs->p_block->i_pts;
++        if( packet->i_pts <= VLC_TICK_INVALID )
++            packet->i_pts = bs->p_block->i_dts;
++        bs->p_block->i_pts = bs->p_block->i_dts = VLC_TICK_INVALID;
++        block_GetBytes( bs, packet->p_buffer, bytes );
++        block_BytestreamFlush( bs );
++        int ret = DecodePacket( dec, packet );
++        if( ret != VLCDEC_SUCCESS )
++            return ret;
++    }
++    return VLCDEC_SUCCESS;
++}
++
+ static block_t * ConvertAVFrame( decoder_t *p_dec, AVFrame *frame )
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+     AVCodecContext *ctx = p_sys->p_context;
+     block_t *p_block;
+ 
++    if( p_sys->vivid_parser )
++    {
++        AVFrameSideData *side = av_frame_get_side_data( frame, AV_FRAME_DATA_AUDIO_VIVID );
++        const AVAudioVividMetadata *v = side ? (const void *)side->data : NULL;
++        const int channels = frame->ch_layout.nb_channels;
++        block_t *out = NULL;
++        if( v && side->size >= sizeof(*v) && v->channel_layout &&
++            v->metadata_size && v->metadata_size <= 65536 &&
++            v->metadata_size == side->size - sizeof(*v) &&
++            frame->format == AV_SAMPLE_FMT_S16 && frame->nb_samples > 0 &&
++            frame->nb_samples <= 65536 && v->nb_samples == (unsigned)frame->nb_samples &&
++            channels > 0 && channels <= 32 &&
++            frame->linesize[0] >= frame->nb_samples * channels * 2 )
++        {
++            size_t pcm = frame->nb_samples * channels * 2;
++            out = block_Alloc( sizeof(vlc_vivid_frame_t) + pcm + v->metadata_size );
++            if( out )
++            {
++                vlc_vivid_frame_t *h = (void *)out->p_buffer;
++                *h = (vlc_vivid_frame_t){ v->channel_layout, pcm, v->metadata_size, 1.f };
++                memcpy( h + 1, frame->data[0], pcm );
++                memcpy( out->p_buffer + sizeof(*h) + pcm, v->metadata, v->metadata_size );
++                out->i_nb_samples = frame->nb_samples;
++                out->i_pts = frame->pts > 0 ? frame->pts : VLC_TICK_INVALID;
++            }
++        }
++        else
++            msg_Err( p_dec, "Invalid Audio Vivid frame or missing metadata" );
++        av_frame_free( &frame );
++        return out;
++    }
++
+     /* Interleave audio if required */
+     if( av_sample_fmt_is_planar( ctx->sample_fmt ) )
+     {
+@@ -631,6 +765,17 @@ static void SetupOutputFormat( decoder_t *p_dec, bool b_trust )
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+ 
++    if( p_sys->vivid_parser )
++    {
++        audio_sample_format_t *fmt = &p_dec->fmt_out.audio;
++        p_dec->fmt_out.i_codec = fmt->i_format = VLC_CODEC_VIVID;
++        fmt->i_rate = p_sys->p_context->sample_rate;
++        fmt->i_channels = p_sys->p_context->ch_layout.nb_channels;
++        fmt->i_physical_channels = 0;
++        fmt->i_frame_length = 1;
++        fmt->i_bytes_per_frame = fmt->i_channels * 2;
++        return;
++    }
+     p_dec->fmt_out.i_codec = GetVlcAudioFormat( p_sys->p_context->sample_fmt );
+     p_dec->fmt_out.audio.channel_type = p_dec->fmt_in.audio.channel_type;
+     p_dec->fmt_out.audio.i_format = p_dec->fmt_out.i_codec;
+diff --git a/modules/codec/avcodec/fourcc.c b/modules/codec/avcodec/fourcc.c
+index d945d49..7f83393 100644
+--- a/modules/codec/avcodec/fourcc.c
++++ b/modules/codec/avcodec/fourcc.c
+@@ -462,6 +462,7 @@ static const struct vlc_avcodec_fourcc audio_codecs[] =
+     { VLC_CODEC_RALF, AV_CODEC_ID_RALF },
+     { VLC_CODEC_INDEO_AUDIO, AV_CODEC_ID_IAC },
+     /* AV_CODEC_ID_ILBC */
++    { VLC_CODEC_AV3A, AV_CODEC_ID_AVS3DA },
+     { VLC_CODEC_OPUS, AV_CODEC_ID_OPUS },
+     /* AV_CODEC_ID_COMFORT_NOISE */
+     { VLC_CODEC_TAK, AV_CODEC_ID_TAK },
+diff --git a/modules/demux/mp4/essetup.c b/modules/demux/mp4/essetup.c
+index cd176f3..271ce5f 100644
+--- a/modules/demux/mp4/essetup.c
++++ b/modules/demux/mp4/essetup.c
+@@ -966,6 +966,12 @@ int SetupAudioES( demux_t *p_demux, mp4_track_t *p_track, MP4_Box_t *p_sample )
+             }
+             break;
+         }
++        case VLC_CODEC_AV3A:
++            /* The first access unit supplies the actual bed + object count.
++             * dca3 is a container descriptor, not codec initialization data. */
++            p_track->fmt.i_codec = VLC_CODEC_AV3A;
++            p_track->fmt.audio.i_channels = 0;
++            break;
+         case ATOM_Opus:
+         {
+             const MP4_Box_t *p_dOps = MP4_BoxGet(  p_sample, "dOps" );
+diff --git a/modules/demux/mp4/libmp4.c b/modules/demux/mp4/libmp4.c
+index 1f2468e..aa092a7 100644
+--- a/modules/demux/mp4/libmp4.c
++++ b/modules/demux/mp4/libmp4.c
+@@ -4663,6 +4663,8 @@ static const struct
+     { ATOM_alac,    MP4_ReadBox_sample_soun,  ATOM_stsd },
+     { ATOM_WMA2,    MP4_ReadBox_sample_soun,  ATOM_stsd }, /* flip4mac */
+     { ATOM_wma,     MP4_ReadBox_sample_soun,  ATOM_stsd }, /* ismv wmapro */
++    { VLC_CODEC_AV3A, MP4_ReadBox_sample_soun, ATOM_stsd },
++    { VLC_FOURCC('d','c','a','3'), MP4_ReadBox_Binary, VLC_CODEC_AV3A },
+     { ATOM_Opus,    MP4_ReadBox_sample_soun,  ATOM_stsd },
+     /* Sound extensions */
+     { ATOM_chan,    MP4_ReadBox_stsdext_chan, 0 },
+diff --git a/modules/demux/mpeg/ts_psi.c b/modules/demux/mpeg/ts_psi.c
+index ebb4b72..10816e5 100644
+--- a/modules/demux/mpeg/ts_psi.c
++++ b/modules/demux/mpeg/ts_psi.c
+@@ -1443,6 +1443,9 @@ static void PIDFillFormat( demux_t *p_demux, ts_stream_t *p_pes,
+         es_format_Change( fmt, VIDEO_ES, VLC_CODEC_CAVS );
+         break;
+ 
++    case 0xd5:
++        es_format_Change( fmt, AUDIO_ES, VLC_CODEC_AV3A );
++        break;
+     case 0x81:  /* A52 (audio) */
+         es_format_Change( fmt, AUDIO_ES, VLC_CODEC_A52 );
+         break;
+diff --git a/src/audio_output/dec.c b/src/audio_output/dec.c
+index 7eca0de..92262a0 100644
+--- a/src/audio_output/dec.c
++++ b/src/audio_output/dec.c
+@@ -217,6 +217,8 @@ static void aout_DecSilence (audio_output_t *aout, vlc_tick_t length, vlc_tick_t
+ {
+     aout_owner_t *owner = aout_owner (aout);
+     const audio_sample_format_t *fmt = &owner->mixer_format;
++    if (fmt->i_format == VLC_CODEC_VIVID)
++        return; /* Synthetic PCM has no spatial metadata. */
+     size_t frames = (fmt->i_rate * length) / CLOCK_FREQ;
+ 
+     block_t *block = block_Alloc (frames * fmt->i_bytes_per_frame
+@@ -394,12 +396,20 @@ int aout_DecPlay (audio_output_t *aout, block_t *block, int input_rate)
+         vlc_mutex_unlock (&owner->vp.lock);
+     }
+ 
+-    block = aout_FiltersPlay (owner->filters, block, input_rate);
+-    if (block == NULL)
+-        goto lost;
+-
+-    /* Software volume */
+-    aout_volume_Amplify (owner->volume, block);
++    if (owner->mixer_format.i_format == VLC_CODEC_VIVID)
++    {
++        /* Only the native renderer can change speed without splitting frames. */
++        vlc_vivid_frame_t *frame = (void *)block->p_buffer;
++        frame->speed = (float)INPUT_RATE_DEFAULT / input_rate;
++        block->i_length = block->i_length * input_rate / INPUT_RATE_DEFAULT;
++    }
++    else
++    {
++        block = aout_FiltersPlay (owner->filters, block, input_rate);
++        if (block == NULL)
++            goto lost;
++        aout_volume_Amplify (owner->volume, block);
++    }
+ 
+     /* Drift correction */
+     aout_DecSynchronize (aout, block->i_pts, input_rate);
+diff --git a/src/audio_output/output.c b/src/audio_output/output.c
+index bb8e4c3..d156c85 100644
+--- a/src/audio_output/output.c
++++ b/src/audio_output/output.c
+@@ -612,7 +612,8 @@ void aout_OutputPlay (audio_output_t *aout, block_t *block)
+ #ifndef NDEBUG
+     aout_owner_t *owner = aout_owner (aout);
+     assert (owner->mixer_format.i_frame_length > 0);
+-    assert (block->i_buffer == 0 || block->i_buffer / block->i_nb_samples ==
++    assert (owner->mixer_format.i_format == VLC_CODEC_VIVID ||
++            block->i_buffer == 0 || block->i_buffer / block->i_nb_samples ==
+             owner->mixer_format.i_bytes_per_frame /
+             owner->mixer_format.i_frame_length);
+ #endif
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 59b11a9..c0b7aa8 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -322,6 +322,8 @@ static int aout_update_format( decoder_t *p_dec )
+ 
+     if( p_owner->p_aout &&
+        ( !AOUT_FMTS_IDENTICAL(&p_dec->fmt_out.audio, &p_owner->fmt.audio) ||
++         (p_dec->fmt_out.i_codec == VLC_CODEC_VIVID &&
++          p_dec->fmt_out.audio.i_channels != p_owner->fmt.audio.i_channels) ||
+          p_dec->fmt_out.i_codec != p_dec->fmt_out.audio.i_format ||
+          p_dec->fmt_out.i_profile != p_owner->fmt.i_profile ) )
+     {
+diff --git a/src/misc/fourcc_list.h b/src/misc/fourcc_list.h
+index a8ae883..2bb49f3 100644
+--- a/src/misc/fourcc_list.h
++++ b/src/misc/fourcc_list.h
+@@ -1455,6 +1455,8 @@ static const staticentry_t p_list_audio[] = {
+         A("vorb"),
+         A("vor1"),
+ 
++    B(VLC_CODEC_AV3A, "AVS3 Audio Vivid"),
++    B(VLC_CODEC_VIVID, "Audio Vivid PCM with metadata"),
+     B(VLC_CODEC_OPUS, "Opus Audio"),
+         A("Opus"),
+         A("opus"),
