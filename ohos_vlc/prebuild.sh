@@ -137,10 +137,11 @@ function prepare_lycium()
 
 # Lycium reuses local archives and checks SHA512SUM again before unpacking.
 # Check early so a mirror outage cannot waste a full dependency build.
-function fetch_a52dec()
+function fetch_verified_archive()
 (
-    cd "$LYCIUM_COMMUNITY_DIR/a52dec" || return 1
-    local archive=a52dec-0.8.0.tar.gz
+    cd "$1" || return 1
+    local archive=$2
+    shift 2
     local mirror expected
     expected=$(awk -v name="$archive" '$2 == name { print $1 }' SHA512SUM) || return 1
     if [[ ! $expected =~ ^[[:xdigit:]]{128}$ ]]; then
@@ -153,9 +154,7 @@ function fetch_a52dec()
     local tmp
     tmp=$(mktemp "$archive.XXXXXX") || return 1
     trap 'rm -f -- "$tmp"' EXIT
-    for mirror in \
-        https://distfiles.macports.org/a52dec \
-        https://distfiles.adelielinux.org/source/a52dec
+    for mirror in "$@"
     do
         echo "Fetching $archive from $mirror"
         if curl -fsSL --retry 2 --retry-all-errors --connect-timeout 10 --max-time 60 \
@@ -169,6 +168,29 @@ function fetch_a52dec()
     done
     echo "ERROR: no verified source available for $archive" >&2
     return 1
+)
+
+function prepare_speex()
+(
+    cd "$LYCIUM_THIRDPARTY_DIR/speex" || return 1
+    # The Xiph release includes configure. Keep Lycium's OHOS toolchain
+    # and libogg dependency, replacing only the Gitee snapshot packaging.
+    sed -i \
+        -e 's/^pkgver=Speex-1\.2\.1$/pkgver=1.2.1/' \
+        -e 's|^source=.*|source="https://downloads.xiph.org/releases/speex/speex-1.2.1.tar.gz"|' \
+        -e 's/^packagename=\$builddir\.zip$/packagename=$builddir.tar.gz/' \
+        -e 's/^autogenflag=true$/autogenflag=false/' HPKBUILD || return 1
+    grep -Fxq 'pkgver=1.2.1' HPKBUILD &&
+        grep -Fxq 'packagename=$builddir.tar.gz' HPKBUILD &&
+        grep -Fxq 'autogenflag=false' HPKBUILD || return 1
+    # VLC 3.0.24 contrib/src/speex/SHA512SUMS
+    printf '%s  %s\n' \
+        '52e00300df82e1c7fb527b245af02b99a1f37faef74d004b7cd981052f1aa22a412cb18f5c7a5618df4c958f727c97eb7385beec99d68548d5b02e76192d4e0a' \
+        'speex-1.2.1.tar.gz' > SHA512SUM || return 1
+    fetch_verified_archive . speex-1.2.1.tar.gz \
+        https://downloads.xiph.org/releases/speex \
+        https://distfiles.macports.org/speex \
+        https://download.videolan.org/pub/contrib/speex
 )
 
 function configure_lycium_build()
@@ -189,7 +211,10 @@ function configure_lycium_build()
         fi
     done < <(find "$LYCIUM_THIRDPARTY_DIR" "$LYCIUM_COMMUNITY_DIR" -type f -name HPKBUILD -print0)
 
-    fetch_a52dec || return 1
+    fetch_verified_archive "$LYCIUM_COMMUNITY_DIR/a52dec" a52dec-0.8.0.tar.gz \
+        https://distfiles.macports.org/a52dec \
+        https://distfiles.adelielinux.org/source/a52dec || return 1
+    prepare_speex || return 1
 
     # Keep the Lycium package names while replacing the source versions.
     cp -f "$ROOT_DIR/recipes/openssl-3.5.9.HPKBUILD" "$openssl_recipe" || return 1
