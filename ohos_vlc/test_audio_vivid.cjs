@@ -22,6 +22,7 @@ typedef void OH_AudioRenderer;
 #define VIVID_SLOTS 8
 #define true 1
 #define mdate() 20
+#define RecordResumeCallback(q,short_write) ((void)0)
 #define vlc_mutex_trylock(p) (*(p))
 #define vlc_cond_signal(p) (++*(p))
 #define vlc_mutex_unlock(p) ((void)0)

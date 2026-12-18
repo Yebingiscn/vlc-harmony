@@ -53,6 +53,7 @@ typedef struct {
     int p_renderer, clock_timer, is_initialized, is_playing, vivid;
     float vivid_speed;
     vlc_tick_t estimated_hardware_latency, last_write_time;
+    vlc_tick_t trace_next, trace_expected;
 } aout_sys_t;
 typedef struct { aout_sys_t *sys; } audio_output_t;
 static aout_sys_t sys;
@@ -71,6 +72,7 @@ static int OH_AudioRenderer_GetAudioTimestampInfo(int r, int64_t *p, int64_t *ts
 }
 ${section('static void SampleRendererClock(', 'static void StartRendererClock(')}
 ${section('static bool RendererClockDelay(', 'static void ResetEffects(')}
+${section('static void RecordResumeCallback(', 'static bool audio_queue_push(')}
 ${section('static void Pause(', 'static void Flush(')}
 ${section('static int TimeGet(', 'static int Open(')}
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
@@ -113,7 +115,49 @@ int main(void) {
     CHECK(!q->clock_timestamp);
     change_epoch = 0;
     SampleRendererClock(&out);
-    CHECK(TimeGet(&out, &delay) == 0 && delay == 460000 && !q->clock_wait_until);
+    CHECK(TimeGet(&out, &delay) == VLC_EGENERIC && q->clock_position == 48000);
+    RecordResumeCallback(q, false);
+    pos = 50000;
+    SampleRendererClock(&out); /* Same timestamp, larger position. */
+    CHECK(!q->clock_timestamp);
+    now_us += 40000;
+    sample_us = now_us;
+    pos = 49000;
+    SampleRendererClock(&out); /* Regresses but still exceeds the pre-pause poll. */
+    CHECK(!q->clock_timestamp);
+    sample_us = ++now_us;
+    pos = 49920;
+    SampleRendererClock(&out); /* Rebound to the first sample is not progress. */
+    CHECK(TimeGet(&out, &delay) == VLC_EGENERIC);
+    RecordResumeCallback(q, true);
+    CHECK(q->max_callback_gap == 40001 && q->short_writes == 1);
+    now_us += 40000;
+    sample_us = now_us;
+    pos = 51840;
+    SampleRendererClock(&out);
+    CHECK(TimeGet(&out, &delay) == 0 && delay == 420000 && !q->clock_wait_until);
+    CHECK(sys.trace_expected == now_us + delay);
+    now_us = q->resume_at + CLOCK_FREQ;
+    TimeGet(&out, &delay);
+    CHECK(!q->resume_at && !sys.trace_expected);
+    Pause(&out, true, 0);
+    Pause(&out, false, 0);
+    sample_us = now_us;
+    pos = 53000;
+    SampleRendererClock(&out);
+    CHECK(!q->clock_timestamp && !q->short_writes);
+    Pause(&out, true, 0);
+    Pause(&out, false, 0);
+    now_us += 1000;
+    sample_us = now_us;
+    pos = 54000;
+    SampleRendererClock(&out);
+    CHECK(TimeGet(&out, &delay) == VLC_EGENERIC);
+    now_us += 40000;
+    sample_us = now_us;
+    pos = 55920;
+    SampleRendererClock(&out);
+    CHECK(!q->clock_wait_until && q->clock_position == 55920);
     Pause(&out, true, 0);
     Pause(&out, false, 0);
     now_us = q->clock_wait_until - 1;
@@ -122,6 +166,11 @@ int main(void) {
     CHECK(TimeGet(&out, &delay) == 0 && delay == 280000);
     ResetRendererClock(&sys, true);
     CHECK(!q->submitted_bytes && TimeGet(&out, &delay) == VLC_EGENERIC);
+    q->submitted_bytes = 4800 * 4;
+    sample_us = now_us;
+    pos = 960;
+    SampleRendererClock(&out);
+    CHECK(!q->resume_at && !q->clock_wait_until && q->clock_position == 960);
     pause_error = 1;
     Pause(&out, true, 0);
     CHECK(sys.is_playing && q->clock_sampling);

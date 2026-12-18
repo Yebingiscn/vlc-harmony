@@ -1,9 +1,35 @@
 diff --git a/modules/audio_output/audiounit_ohos.c b/modules/audio_output/audiounit_ohos.c
-index 779883c..da20c21 100644
+index 779883c..6f4cde6 100644
 --- a/modules/audio_output/audiounit_ohos.c
 +++ b/modules/audio_output/audiounit_ohos.c
-@@ -177,7 +177,13 @@ static void SampleRendererClock(void *opaque)
+@@ -78,6 +78,12 @@ typedef struct {
+     vlc_tick_t clock_reset_at;
+     vlc_tick_t clock_wait_until;
+     bool clock_sampling;
++    vlc_tick_t resume_at;
++    vlc_tick_t probe_timestamp;
++    uint64_t probe_position;
++    vlc_tick_t last_callback;
++    vlc_tick_t max_callback_gap;
++    unsigned short_writes;
+ } audio_queue_t;
+ 
+ // delay statistics structure
+@@ -137,6 +143,9 @@ struct aout_sys_t {
+     size_t drain_initial_size;        // The queue size at the start of emptying
+     vlc_cond_t drain_cond;           // emptying condition variables
+     vlc_tick_t last_write_time;
++    /* Only touched from callbacks serialized by VLC's output lock. */
++    vlc_tick_t trace_next;
++    vlc_tick_t trace_expected;
+     size_t max_queue_size;
+     bool flushed_since_play;
+     /* Play/Start/Flush/Stop are serialized under VLC's output lock.
+@@ -175,27 +184,55 @@ static void SampleRendererClock(void *opaque)
+         return;
+ 
      vlc_tick_t recovery = -1;
++    bool resumed = false;
      vlc_mutex_lock(&queue->lock);
      const size_t frame_bytes = sys->sample_rate ? queue->bytes_per_second / sys->sample_rate : 0;
 -    if (queue->clock_sampling && epoch == queue->clock_epoch && frame_bytes > 0 &&
@@ -16,13 +42,39 @@ index 779883c..da20c21 100644
 +        epoch == queue->clock_epoch && frame_bytes > 0 &&
          timestamp >= queue->clock_reset_at && timestamp >= queue->clock_timestamp &&
          (uint64_t)position <= queue->submitted_bytes / frame_bytes) {
++        /* The first post-resume position can include progress between the
++         * last poll and Pause. Require progress between two new samples. */
++        if (queue->resume_at && now < queue->clock_wait_until) {
++            bool advanced = queue->probe_timestamp &&
++                timestamp > queue->probe_timestamp &&
++                (uint64_t)position > queue->probe_position;
++            if (!advanced) {
++                if (timestamp > queue->probe_timestamp) {
++                    /* A regression followed by a rebound is not progress. */
++                    if (!queue->probe_timestamp || (uint64_t)position > queue->probe_position)
++                        queue->probe_position = position;
++                    queue->probe_timestamp = timestamp;
++                }
++                vlc_mutex_unlock(&queue->lock);
++                return;
++            }
++        }
          /* The device can reset its playhead when the output route changes. */
-@@ -192,10 +198,12 @@ static void SampleRendererClock(void *opaque)
+         if ((uint64_t)position < queue->clock_position)
+             queue->submitted_bytes = (uint64_t)position * frame_bytes;
+         queue->clock_position = position;
+         queue->clock_timestamp = timestamp;
+         if (queue->clock_wait_until > 0) {
++            resumed = queue->resume_at != 0;
+             recovery = now - queue->clock_reset_at;
+             queue->clock_wait_until = 0;
+         }
      }
      vlc_mutex_unlock(&queue->lock);
      if (recovery >= 0)
 -        msg_Dbg(aout, "OHAudio playhead ready %" PRId64 " ms after flush", recovery / 1000);
-+        msg_Dbg(aout, "OHAudio playhead ready %" PRId64 " ms after flush or resume", recovery / 1000);
++        msg_Dbg(aout, "OHAudio playhead ready %" PRId64 " ms after %s",
++                recovery / 1000, resumed ? "resume" : "flush");
  }
  
 -static void SetRendererClockRunning(aout_sys_t *sys, bool running)
@@ -32,7 +84,7 @@ index 779883c..da20c21 100644
  {
      if (!sys->clock_timer)
          return;
-@@ -203,9 +211,14 @@ static void SetRendererClockRunning(aout_sys_t *sys, bool running)
+@@ -203,9 +240,19 @@ static void SetRendererClockRunning(aout_sys_t *sys, bool running)
      audio_queue_t *queue = &sys->queue;
      vlc_mutex_lock(&queue->lock);
      queue->clock_epoch++;
@@ -40,14 +92,28 @@ index 779883c..da20c21 100644
      queue->clock_sampling = running;
      queue->clock_timestamp = 0;
      queue->clock_reset_at = mdate();
-+    /* Preserve queued and submitted frames across pause. Only suppress drift
-+     * correction until the first new playhead sample, never block playback. */
++    queue->resume_at = transition == CLOCK_RESUME ? queue->clock_reset_at : 0;
++    queue->probe_timestamp = 0;
++    queue->last_callback = queue->resume_at;
++    queue->max_callback_gap = 0;
++    queue->short_writes = 0;
++    sys->trace_next = sys->trace_expected = 0;
++    /* Preserve queued and submitted frames. Only defer drift correction. */
 +    queue->clock_wait_until = transition == CLOCK_RESUME
 +        ? queue->clock_reset_at + VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS) : 0;
      vlc_mutex_unlock(&queue->lock);
      vlc_timer_schedule(sys->clock_timer, false, running ? 1 : 0,
                         VLC_TICK_FROM_MS(AUDIO_CLOCK_POLL_MS));
-@@ -230,7 +243,7 @@ static void StartRendererClock(audio_output_t *aout)
+@@ -218,6 +265,8 @@ static void ResetRendererClock(aout_sys_t *sys, bool after_flush)
+     queue->clock_epoch++;
+     queue->clock_timestamp = 0;
+     queue->clock_position = 0;
++    queue->resume_at = queue->probe_timestamp = 0;
++    sys->trace_next = sys->trace_expected = 0;
+     queue->submitted_bytes = 0;
+     queue->submitted_until = 0;
+     queue->clock_reset_at = mdate();
+@@ -230,7 +279,7 @@ static void StartRendererClock(audio_output_t *aout)
  {
      aout_sys_t *sys = aout->sys;
      if (vlc_timer_create(&sys->clock_timer, SampleRendererClock, aout) == 0)
@@ -56,7 +122,56 @@ index 779883c..da20c21 100644
  }
  
  static void StopRendererClock(aout_sys_t *sys)
-@@ -1013,15 +1026,25 @@ static void Pause(audio_output_t *p_aout, bool b_paused, vlc_tick_t i_date)
+@@ -408,6 +457,19 @@ static void audio_queue_destroy(audio_queue_t *queue)
+     vlc_mutex_destroy(&queue->lock);
+ }
+ 
++/* Caller holds the queue lock. Never log on the audio callback thread. */
++static void RecordResumeCallback(audio_queue_t *q, bool short_write)
++{
++    if (!q->resume_at)
++        return;
++    vlc_tick_t now = mdate();
++    if (now - q->resume_at < CLOCK_FREQ) {
++        q->max_callback_gap = __MAX(q->max_callback_gap, now - q->last_callback);
++        q->last_callback = now;
++        q->short_writes += short_write;
++    }
++}
++
+ static bool audio_queue_push(audio_queue_t *queue, const uint8_t *data,
+                              size_t size, size_t max_queue_size)
+ {
+@@ -445,6 +507,7 @@ static size_t audio_queue_drain(audio_queue_t *queue, uint8_t *output, size_t re
+     vlc_mutex_lock(&queue->lock);
+ 
+     copied = __MIN(requested_size, queue->total_size);
++    RecordResumeCallback(queue, copied < requested_size);
+     size_t first = __MIN(copied, queue->capacity - queue->read_pos);
+     if (output) {
+         memcpy(output, queue->data + queue->read_pos, first);
+@@ -648,6 +711,7 @@ static int32_t WriteVivid(OH_AudioRenderer *renderer, void *opaque, void *audio,
+             sys->vivid_failed = true;
+         vlc_cond_signal(&q->writable);
+     }
++    RecordResumeCallback(q, result != 0);
+     vlc_mutex_unlock(&q->lock);
+     return result;
+ }
+@@ -969,6 +1033,12 @@ static void Play(audio_output_t *p_aout, block_t *p_block)
+ {
+     aout_sys_t *p_sys = p_aout->sys;
+ 
++    if (p_sys->trace_expected) {
++        if (p_block && p_block->i_pts > VLC_TICK_INVALID)
++            msg_Dbg(p_aout, "OHAudio resume estimated drift=%" PRId64 " us",
++                    p_sys->trace_expected - p_block->i_pts);
++        p_sys->trace_expected = 0;
++    }
+     if (p_sys->vivid) {
+         PlayVivid(p_aout, p_block);
+         return;
+@@ -1013,15 +1083,25 @@ static void Pause(audio_output_t *p_aout, bool b_paused, vlc_tick_t i_date)
      }
  
      if (b_paused && p_sys->is_playing) {
@@ -86,14 +201,38 @@ index 779883c..da20c21 100644
          msg_Dbg(p_aout, "Audio resumed");
      }
  }
-@@ -1188,8 +1211,8 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+@@ -1187,9 +1267,23 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+     const bool clock_restarting = !clock_valid && now < queue->clock_wait_until;
      if (!clock_valid)
          hardware_delay = p_sys->estimated_hardware_latency + __MAX(queue->submitted_until - now, 0);
++    if (queue->resume_at && now - queue->resume_at >= CLOCK_FREQ)
++        queue->resume_at = 0;
++    const bool trace = queue->resume_at && now >= p_sys->trace_next;
++    const vlc_tick_t elapsed = now - queue->resume_at;
++    const vlc_tick_t gap = queue->max_callback_gap;
++    const unsigned short_writes = queue->short_writes;
      vlc_mutex_unlock(&queue->lock);
 -    /* Flush resets the device playhead. A stale estimate during re-priming
 -     * can make the core insert synchronization silence. */
++    p_sys->trace_expected = 0;
++    if (trace) {
++        p_sys->trace_next = now + VLC_TICK_FROM_MS(100);
++        msg_Dbg(p_aout, "OHAudio resume +%" PRId64 " ms clock=%s queue=%" PRId64
++                " ms hardware=%" PRId64 " ms maxCallbackGap=%" PRId64 " us shortWrites=%u",
++                elapsed / 1000, clock_valid ? "ready" : clock_restarting ? "waiting" : "fallback",
++                queue_delay / 1000, hardware_delay / 1000, gap, short_writes);
++    }
 +    /* A short fallback estimate after flush or resume can cause the core
 +     * to insert silence and immediately flush the preserved audio. */
      if (clock_restarting) {
          *delay = 0;
          return VLC_EGENERIC;
+@@ -1207,6 +1301,8 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+         total_delay = 0;
+     }
+ 
++    if (trace)
++        p_sys->trace_expected = now + total_delay;
+     update_delay_statistics(p_sys, total_delay);
+ 
+     *delay = total_delay;
