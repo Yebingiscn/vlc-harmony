@@ -64,7 +64,7 @@ export struct MainBrowserPage {
       const opts = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = 200;
       opts.fileSuffixFilters = [
-        '音频|.mp3,.flac,.av3a,.ogg,.wav,.aac,.m4a,.wma,.opus',
+        '音频|.mp3,.flac,.av3a,.dsf,.dff,.ogg,.wav,.aac,.m4a,.wma,.opus',
         '视频|.mp4,.mkv,.avi,.mov,.webm,.ts',
         '光盘映像|.iso',
         'VLC 模块|.so'
@@ -87,7 +87,7 @@ export struct MainBrowserPage {
       return;
     }
     const lower = item.uri.toLowerCase();
-    const audioExts = ['.mp3', '.flac', '.av3a', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
+    const audioExts = ['.mp3', '.flac', '.av3a', '.dsf', '.dff', '.ogg', '.wav', '.aac', '.m4a', '.wma', '.opus'];
     const isAudio = audioExts.some(e => lower.endsWith(e));
     if (isAudio) {
       const artist = item.subtitle.length > 0 && item.subtitle !== '音频' ? item.subtitle : '';

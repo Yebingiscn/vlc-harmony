@@ -191,6 +191,9 @@ export class PlaybackService {
   private pausedByCall: boolean = false;
   private audioEnvSubscribed: boolean = false;
   private lastTimeEmit: number = 0;
+  private audioSeekTimer: number = -1;
+  private audioSeekSerial: number = 0;
+  private audioSeekTarget: number = -1;
   private timeEmitTimer: number = -1;
   private subtitleChoiceMade: boolean = false;
   private subtitleCheckAt: number = 0;
@@ -363,6 +366,9 @@ export class PlaybackService {
       path = path.substring('file://'.length);
     }
     const lower = path.toLowerCase();
+    if (lower.includes('sacd')) {
+      return uri;
+    }
     if (lower.indexOf('dvd') >= 0) {
       return `dvdnav://${path}`;
     }
@@ -945,6 +951,7 @@ export class PlaybackService {
    * 本方法仅做同步簿记,立即返回;player 被标记失效,下次加载由 loadCurrent→ensureLivePlayer 重建。
    */
   stop(): void {
+    this.cancelAudioSeek();
     this.cancelTimeEmit();
     this.saveVideoResume();
     this.pendingResumeMs = 0;
@@ -1051,7 +1058,86 @@ export class PlaybackService {
     await this.loadCurrent();
   }
 
+  // Only the audio slider displays the tentative target. History, lyrics and
+  // media sessions continue to consume the actual player position.
+  getAudioSeekTarget(): number {
+    return this.audioSeekTarget;
+  }
+
+  cancelAudioSeek(): void {
+    if (this.audioSeekTimer !== -1) {
+      clearTimeout(this.audioSeekTimer);
+      this.audioSeekTimer = -1;
+    }
+    this.audioSeekTarget = -1;
+  }
+
+  seekAudioSlider(ms: number): void {
+    const player = this.player;
+    const item = this.getCurrent();
+    if (!player || !item || this.duration <= 0 || !Number.isFinite(ms)) {
+      return;
+    }
+    this.cancelAudioSeek();
+    const serial = ++this.audioSeekSerial;
+    const target = Math.max(0, Math.min(this.duration, Math.floor(ms)));
+    const localAudio = item.type === 1 && (item.uri.startsWith('file://') || item.uri.startsWith('/'));
+    const started = Date.now();
+    let sent = started;
+    let retried = false;
+    this.audioSeekTarget = target;
+    const verify = (): void => {
+      if (serial !== this.audioSeekSerial || this.audioSeekTarget < 0) {
+        return;
+      }
+      this.audioSeekTimer = -1;
+      if (player !== this.player || item !== this.getCurrent() ||
+        (this.state !== PlayState.PLAYING && this.state !== PlayState.PAUSED)) {
+        this.cancelAudioSeek();
+        this.notifyChange();
+        return;
+      }
+      const actual = player.getTime();
+      const now = Date.now();
+      const elapsed = now - sent;
+      // During playback the clock may already have advanced since submission.
+      const advance = this.state === PlayState.PLAYING ? elapsed * this.speed : 0;
+      const delta = actual - target;
+      const confirmed = actual >= 0 && delta >= -500 && delta <= advance + 500;
+      if (!confirmed && elapsed < 1000) {
+        this.audioSeekTimer = setTimeout(verify, 1000 - elapsed);
+        return;
+      }
+      const retry = !confirmed && !retried && localAudio && actual >= 0 &&
+        this.state === PlayState.PLAYING && elapsed < 2000 &&
+        (delta < -1500 || delta > advance + 1500);
+      hilog.info(LOG_DOMAIN, LOG_TAG,
+        '[VLC] audio seek id=%{public}d targetMs=%{public}d actualMs=%{public}d deltaMs=%{public}d elapsedMs=%{public}d result=%{public}s',
+        serial, target, actual, delta, now - started, confirmed ? 'confirmed' : retry ? 'retry' : 'unconfirmed');
+      if (retry) {
+        retried = true;
+        sent = now;
+        player.setTime(target);
+        this.audioSeekTimer = setTimeout(verify, 350);
+        return;
+      }
+      this.cancelAudioSeek();
+      if (actual >= 0) {
+        this.cancelTimeEmit();
+        this.position = actual;
+        this.lastTimeEmit = now;
+        this.emitTime();
+      } else {
+        this.notifyChange();
+      }
+    };
+    player.setTime(target);
+    this.audioSeekTimer = setTimeout(verify, 350);
+    this.notifyChange();
+  }
+
   seek(ms: number): void {
+    this.cancelAudioSeek();
     // 不立即覆写 position：VLC setTime 异步生效，立即覆写会导致连续 seek 时
     // getPosition() 返回目标位置而非实际位置，HUD 提示与实际跳转不一致。
     // position 由 onTimeUpdate 回调更新为实际播放位置。
@@ -1060,6 +1146,7 @@ export class PlaybackService {
 
   /** 按 0.0-1.0 位置 seek(bluray/dvdnav 的 navigator 会覆盖 setTime,position seek 更可靠)。 */
   seekPosition(pos: number): void {
+    this.cancelAudioSeek();
     const clamped: number = Math.max(0, Math.min(1, pos));
     hilog.info(LOG_DOMAIN, LOG_TAG,
       '[VLC] seekPosition pos=%{public}f clamped=%{public}f duration=%{public}d',
@@ -1138,6 +1225,7 @@ export class PlaybackService {
   }
 
   release(): void {
+    this.cancelAudioSeek();
     this.libGeneration++;
     const warmup = this.libWarmup;
     this.libWarmup = null;
@@ -1824,6 +1912,7 @@ export class PlaybackService {
         void MediaSessionManager.updatePlaybackState(PlayState.PAUSED, this.position, this.duration, this.speed);
         break;
       case 'stopped':
+        this.cancelAudioSeek();
         this.state = PlayState.STOPPED;
         this.emitState();
         this.stopSessionSync();
@@ -1831,6 +1920,7 @@ export class PlaybackService {
         void MediaSessionManager.updatePlaybackState(PlayState.STOPPED, this.position, this.duration, this.speed);
         break;
       case 'ended':
+        this.cancelAudioSeek();
         this.saveVideoResume(true);
         this.emitMediaEnded();
         this.onComplete();
@@ -1839,6 +1929,7 @@ export class PlaybackService {
         void MediaSessionManager.updatePlaybackState(PlayState.STOPPED, this.position, this.duration, this.speed);
         break;
       case 'error':
+        this.cancelAudioSeek();
         hilog.error(LOG_DOMAIN, LOG_TAG, '[VLC] MediaPlayerEncounteredError');
         this.state = PlayState.ERROR;
         this.emitState();
@@ -1941,6 +2032,7 @@ export class PlaybackService {
   }
 
   private async loadCurrent(): Promise<void> {
+    this.cancelAudioSeek();
     this.saveVideoResume();
     await this.resumeSaveChain;
     const item = this.getCurrent();
@@ -1992,6 +2084,7 @@ export class PlaybackService {
 
     // VLC 在 seek 后会按 file-caching 重新缓冲。本地音乐使用较短的缓冲，
     // 文档视频保留一秒作为高分辨率硬解的预热时间。
+    media.addOption(item.type === 1 ? ':role=music' : ':role=video');
     const localAudio: boolean = item.type === 1 && (openWithFd || mrl.startsWith('file:///') || mrl.startsWith('/'));
     if (localAudio || openWithFd) {
       const cacheMs: number = localAudio ? 300 : 1000;
@@ -2044,6 +2137,7 @@ export class PlaybackService {
     }
 
     this.player.setVideoVrrAllowed(this.videoVrrAllowed && this.videoOutId.length > 0);
+    this.cancelAudioSeek();
     if (!this.player.setMedia(media)) {
       hilog.error(LOG_DOMAIN, LOG_TAG, '[VLC] setMedia FAILED uri=%{public}s', item.uri);
       media.release();

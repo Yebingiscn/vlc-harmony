@@ -471,7 +471,7 @@ export struct AudioBrowserPage {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const opts = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = 200;
-      opts.fileSuffixFilters = ['音频 (.mp3, .flac, .av3a, .ogg, .wav, .aac, .m4a)|.mp3,.flac,.av3a,.ogg,.wav,.aac,.m4a'];
+      opts.fileSuffixFilters = ['音频 (.mp3, .flac, .av3a, .dsf, .dff, .ogg, .wav, .aac, .m4a)|.mp3,.flac,.av3a,.dsf,.dff,.ogg,.wav,.aac,.m4a'];
       opts.mergeMode = picker.MergeTypeMode.AUDIO;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris: string[] = await docPicker.select(opts);

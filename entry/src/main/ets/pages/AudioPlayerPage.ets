@@ -52,6 +52,41 @@ class AudioPlayerViewModel implements PlaybackListener {
   @Trace state: PlayState = PlayState.IDLE;
   @Trace duration: number = 0;
   @Trace position: number = 0;
+  @Trace sliderPreview: number = -1;
+  private dragUri: string = '';
+
+  sliderTime(): number {
+    return this.sliderPreview >= 0 ? this.sliderPreview : this.position;
+  }
+
+  cancelDrag(): void {
+    this.dragUri = '';
+    this.sliderPreview = PlaybackService.getInstance().getAudioSeekTarget();
+  }
+
+  changeSlider(value: number, mode: SliderChangeMode): void {
+    const service = PlaybackService.getInstance();
+    if (this.duration <= 0 || this.locked || this.uri !== service.getCurrent()?.uri) {
+      this.cancelDrag();
+      return;
+    }
+    if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
+      if (!this.dragUri) {
+        service.cancelAudioSeek();
+        this.dragUri = this.uri;
+      }
+      if (this.dragUri === this.uri) {
+        this.sliderPreview = Math.floor(value);
+      }
+      return;
+    }
+    if (this.dragUri && this.dragUri !== this.uri) {
+      this.cancelDrag();
+      return;
+    }
+    this.dragUri = '';
+    service.seekAudioSlider(value);
+  }
   @Trace title: string = '';
   @Trace artist: string = '';
   @Trace artworkPath: string = '';
@@ -99,6 +134,9 @@ class AudioPlayerViewModel implements PlaybackListener {
     this.state = s.state;
     this.duration = s.duration;
     this.position = s.position;
+    if (!this.dragUri || this.dragUri !== uri) {
+      this.sliderPreview = PlaybackService.getInstance().getAudioSeekTarget();
+    }
     this.title = s.title;
     this.artist = s.artist.length > 0 ? s.artist : (cur?.artistName ?? '');
     this.artworkPath = s.artworkPath;
@@ -112,7 +150,9 @@ class AudioPlayerViewModel implements PlaybackListener {
       void PlaybackHistory.record(uri, this.title, s.duration, this.artworkPath,
         cur?.artistName ?? '', cur?.albumName ?? '', 'audio');
     }
-    this.onAbLoopCheck?.();
+    if (this.sliderPreview < 0) {
+      this.onAbLoopCheck?.();
+    }
   }
 
   toggleLock(): void {
@@ -451,9 +491,9 @@ export struct AudioPlayerPage {
 
         // 时间轴
         Row() {
-          Text(formatDuration(this.vm.position)).fontSize(12).fontColor($r('app.color.list_subtitle')).width(48)
+          Text(formatDuration(this.vm.sliderTime())).fontSize(12).fontColor($r('app.color.list_subtitle')).width(48)
           Slider({
-            value: this.vm.position,
+            value: this.vm.sliderTime(),
             min: 0,
             max: Math.max(1, this.vm.duration),
             step: 1,
@@ -465,9 +505,11 @@ export struct AudioPlayerPage {
             .trackColor($r('app.color.card_border'))
             .enabled(!this.vm.locked && this.vm.duration > 0)
             .onChange((v: number, mode: SliderChangeMode) => {
-              if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-                const seekMs = Math.floor(v);
-                PlaybackService.seek(seekMs);
+              this.vm.changeSlider(v, mode);
+            })
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Cancel) {
+                this.vm.cancelDrag();
               }
             })
           Text(formatDuration(this.vm.duration))

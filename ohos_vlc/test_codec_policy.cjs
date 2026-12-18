@@ -1,27 +1,31 @@
 // Execute actual FFmpeg policy/PTS functions with deterministic native API stubs.
-// node test_codec_policy.cjs <patched ffmpeg tree> <clang> <temporary directory>
+// node test_codec_policy.cjs <patched ffmpeg tree> <clang> <temporary directory> [patched VLC tree]
 const fs = require('node:fs');
 const path = require('node:path');
 const cp = require('node:child_process');
 const assert = require('node:assert/strict');
 const [tree, clang = 'clang', temporary = '.tmp/codec-policy-test'] = process.argv.slice(2);
 const source = fs.readFileSync(path.join(tree, 'libavcodec/ohdec.c'), 'utf8');
-function extract(name) {
+const sacd = fs.readFileSync(path.join(tree, 'libavformat/sacddec.c'), 'utf8');
+function extract(name, sourceText = source) {
   const pattern = new RegExp(`^(?:static (?:av_cold )?)?(?:void|int|int64_t|bool) ${name}\\([^;{]*\\)\\s*\\{`, 'm');
-  const match = pattern.exec(source);
+  const match = pattern.exec(sourceText);
   assert(match, `actual implementation of ${name} exists`);
-  const start = source.indexOf('{', match.index);
+  const start = sourceText.indexOf('{', match.index);
   let depth = 1, end = start + 1;
-  while (depth && end < source.length) {
-    if (source[end] === '{') depth++;
-    if (source[end] === '}') depth--;
+  while (depth && end < sourceText.length) {
+    if (sourceText[end] === '{') depth++;
+    if (sourceText[end] === '}') depth--;
     end++;
   }
-  return source.slice(match.index, end);
+  return sourceText.slice(match.index, end);
 }
-const names = ['oh_decode_supports_smart_fluency', 'oh_decode_set_format',
+const vlc = process.argv[5];
+const repair = vlc && fs.readFileSync(path.join(vlc, 'modules/codec/avcodec/dts_pts_repair.h'), 'utf8')
+  .replace(/^#.*$/gm, '');
+const names = ['oh_decode_layout', 'oh_decode_supports_smart_fluency', 'oh_decode_set_format',
   'oh_decode_update_playback_policy', 'oh_decode_queue_pts', 'oh_decode_resolve_output_pts',
-  'avcodec_ohcodec_set_playback_speed', 'avcodec_ohcodec_set_video_vrr_allowed'];
+  'avcodec_ohcodec_set_decode_hints', 'avcodec_ohcodec_set_playback_speed', 'avcodec_ohcodec_set_video_vrr_allowed'];
 assert(source.indexOf('oh_decode_update_playback_policy(avctx);', source.indexOf('static int oh_decode_start')) <
   source.indexOf('static av_cold int oh_decode_init'), 'FULL applied during Start before first input');
 assert(source.includes('s->policy_retry_after_us = 0;'), 'seek/speed can supersede delayed retry');
@@ -29,6 +33,7 @@ fs.mkdirSync(temporary, {recursive: true});
 const c = path.resolve(temporary, 'policy.c');
 fs.writeFileSync(c, `
 typedef _Bool bool;
+typedef int int32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 int _fltused=0;
@@ -71,7 +76,7 @@ typedef struct {
   struct { const char *frame_rate, *enable_vrr, *retention_mode, *decoder_speed; } keys;
   void *dec, *dec_ref;
   bool output_to_window, direct_surface_output, hardware_decoder;
-  bool smart_fluency_failed, smart_fluency_active, playback_policy_pending;
+  double restore_fps; bool boosted, preroll, preserve_frames; bool smart_fluency_failed, smart_fluency_active, playback_policy_pending;
   bool vrr_allowed, vrr_active, vrr_failed;
   bool output_pts_unreliable;
   double requested_playback_speed, configured_frame_rate;
@@ -81,10 +86,10 @@ typedef struct {
   int64_t pending_pts[OH_PTS_QUEUE_SIZE];
 } OHCodecDecContext;
 typedef struct {
-  void *priv_data; Codec *codec; int codec_id, width, height;
+  void *priv_data; Codec *codec; int codec_id, width, height, profile, bits_per_raw_sample;
   Buffer *hw_device_ctx; Rational framerate;
 } AVCodecContext;
-typedef struct { int mode, vrr, has_mode, has_vrr; double speed, fps; } OH_AVFormat;
+typedef struct { int mode, vrr, has_mode, has_vrr, graphic, pixel, bits; double speed, fps; } OH_AVFormat;
 static OH_AVFormat pool[8]; static int occupied[8];
 static int64_t now=10000000;
 static int attempts, failures, fail_full, fail_vrr_off, fail_config, allocations_fail;
@@ -101,6 +106,20 @@ static void av_log(void *ctx,int level,const char *message,...) {}
 static int ff_oh_err_to_ff_err(int err) { return -err; }
 static void ff_mutex_lock(int *m) { if(*m) unlocked_errors++; *m=1; }
 static void ff_mutex_unlock(int *m) { if(!*m) unlocked_errors++; *m=0; }
+#define AV_PROFILE_HEVC_MAIN_10 2
+#define AV_PROFILE_H264_HIGH_10 110
+#define OH_MD_KEY_BITS_PER_CODED_SAMPLE "bits"
+enum AVPixelFormat { AV_PIX_FMT_NONE = -1, AV_PIX_FMT_NV12 = 1, AV_PIX_FMT_NV21,
+                     AV_PIX_FMT_YUV420P, AV_PIX_FMT_P010, AV_PIX_FMT_OHCODEC };
+enum { NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP = 10, NATIVEBUFFER_PIXEL_FMT_YCRCB_420_SP,
+       NATIVEBUFFER_PIXEL_FMT_YCBCR_420_P, NATIVEBUFFER_PIXEL_FMT_YCBCR_P010,
+       NATIVEBUFFER_PIXEL_FMT_YCRCB_P010 };
+static int ff_oh_pix_to_ff_pix(int pixel) { return pixel; }
+static bool OH_AVFormat_GetIntValue(OH_AVFormat *p,const char *key,int *value) {
+  *value=!strcmp(key,"video_graphic_pixel_format") ? p->graphic :
+         !strcmp(key,"bits") ? p->bits : p->pixel;
+  return *value!=0;
+}
 static OH_AVFormat *OH_AVFormat_Create(void) {
   if (allocations_fail) { allocations_fail--; return NULL; }
   for(int i=0;i<8;i++) if(!occupied[i]) { occupied[i]=1; pool[i]=(OH_AVFormat){0}; return &pool[i]; }
@@ -131,7 +150,33 @@ static int OH_VideoDecoder_Configure(void *dec,OH_AVFormat *p) {
 static int OH_VideoDecoder_SetSurface(void *dec,void *win) {return 0;}
 static void av_refstruct_unref(void **ref) { *ref=NULL; }
 static int oh_decode_create(OHCodecDecContext *s,AVCodecContext *c) {recreated++;s->dec=(void *)1;return 0;}
-${names.map(extract).join('\n')}
+#define FF_ARRAY_ELEMS(a) (sizeof(a)/sizeof((a)[0]))
+#define AVPROBE_SCORE_MAX 100
+${sacd.match(/^#define (?:MASTER_TOC_LSN|SECTOR_SIZE|RAW_SECTOR_SIZE|RAW_SECTOR_HEADER) .+$/gm).join('\n')}
+typedef struct { unsigned char *buf; int buf_size; } AVProbeData;
+static int memcmp(const void *a,const void *b,__SIZE_TYPE__ n) {
+  for (__SIZE_TYPE__ i=0;i<n;i++)
+    if (((const unsigned char*)a)[i]!=((const unsigned char*)b)[i]) return 1;
+  return 0;
+}
+${extract('sacd_probe', sacd)}
+static int check_disc(void) {
+  static unsigned char bytes[510*2064+12+8];
+  AVProbeData p={bytes,sizeof(bytes)};
+  if (sacd_probe(&p))return 0;
+  for (int i=0;i<2;i++) {
+    int offset=i ? 510*2064+12 : 510*2048;
+    memcpy(bytes+offset,"SACDMTOC",8);
+    p.buf_size=offset+7;
+    if (sacd_probe(&p))return 0;
+    p.buf_size++;
+    if (sacd_probe(&p)!=AVPROBE_SCORE_MAX)return 0;
+    bytes[offset]=0;
+  }
+  return 1;
+}
+${repair || ''}
+${names.map(name => extract(name)).join('\n')}
 static Codec codec={"ohcodec"};
 static OHCodecDecContext ctx;
 static AVCodecContext avctx;
@@ -209,7 +254,7 @@ int run(int test) {
     oh_decode_queue_pts(&ctx,&avctx,100);oh_decode_queue_pts(&ctx,&avctx,3500000);oh_decode_queue_pts(&ctx,&avctx,4000000);
     return oh_decode_resolve_output_pts(&ctx,&avctx,4000000)==4000000 && ctx.nb_pending_pts==1;
   case 18: // Full queue retires only oldest, not the whole timestamp map.
-    for(int i=0;i<256;i++)oh_decode_queue_pts(&ctx,&avctx,i+1);
+    for(int i=0;i<OH_PTS_QUEUE_SIZE;i++)oh_decode_queue_pts(&ctx,&avctx,i+1);
     oh_decode_queue_pts(&ctx,&avctx,257);
     return ctx.nb_pending_pts==256 && oh_decode_resolve_output_pts(&ctx,&avctx,256)==256;
   case 19: // No runtime keys for VRR, stay system-managed.
@@ -217,6 +262,67 @@ int run(int test) {
   case 20: // Cadence becoming known late requests policy update.
     ctx.vrr_allowed=true;ctx.configured_frame_rate=0;
     avcodec_ohcodec_set_video_vrr_allowed(&avctx,1);oh_decode_update_playback_policy(&avctx);return runtime_vrr==1;
+  case 26: {
+    avctx.codec_id=AV_CODEC_ID_HEVC;avctx.profile=AV_PROFILE_HEVC_MAIN_10;
+    OH_AVFormat fmt={.pixel=AV_PIX_FMT_NV12};
+    if(oh_decode_layout(&avctx,&fmt,true)!=AV_PIX_FMT_P010)return 0;
+    fmt.bits=8;
+    if(oh_decode_layout(&avctx,&fmt,false)!=AV_PIX_FMT_NV12)return 0;
+    fmt.graphic=NATIVEBUFFER_PIXEL_FMT_YCBCR_P010;
+    if(oh_decode_layout(&avctx,&fmt,false)!=AV_PIX_FMT_P010)return 0;
+    fmt.bits=10;fmt.graphic=NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP;
+    return oh_decode_layout(&avctx,&fmt,true)==AV_PIX_FMT_NV12;
+  }
+  case 27: {
+    OH_AVFormat fmt={.graphic=NATIVEBUFFER_PIXEL_FMT_YCRCB_P010};
+    return oh_decode_layout(&avctx,&fmt,true)==AV_PIX_FMT_P010 &&
+           oh_decode_layout(&avctx,&fmt,false)==AV_PIX_FMT_NONE;
+  }
+  case 25:
+    avcodec_ohcodec_set_playback_speed(&avctx,2);
+    avcodec_ohcodec_set_decode_hints(&avctx,0,1);oh_decode_update_playback_policy(&avctx);
+    if (ctx.boosted || ctx.smart_fluency_active)return 0;
+    avcodec_ohcodec_set_decode_hints(&avctx,0,0);oh_decode_update_playback_policy(&avctx);
+    return ctx.smart_fluency_active;
+  ${repair ? `
+  case 28: {
+    struct mp_dts_pts_repair r={0};
+    for(int i=0;i<12;i++) {
+      double t=1+i*0.04;
+      mp_dts_pts_packet(&r,t,t,0.04,25,true);
+      double result=mp_dts_pts_frame(&r,(i==3||i==7)?t-0.08:t,true);
+      if (i>=7 && fabs(result-t)>0.000001)return 0;
+    }
+    if(!r.active)return 0;
+    mp_dts_pts_reset(&r);
+    if(!mp_dts_pts_no_drop(&r))return 0;
+    mp_dts_pts_packet(&r,2,2,0.03,25,true);
+    return !r.active && !mp_dts_pts_no_drop(&r);
+  }
+  case 29: {
+    struct mp_dts_pts_repair r={0};
+    for(int i=0;i<65;i++) {
+      double t=1+i*0.04;
+      mp_dts_pts_packet(&r,t,t,0.04,25,true);
+      if(mp_dts_pts_frame(&r,t,true)!=t)return 0;
+    }
+    return !r.active && !mp_dts_pts_no_drop(&r);
+  }` : ''}
+  case 22:
+    avcodec_ohcodec_set_playback_speed(&avctx,2);
+    avcodec_ohcodec_set_decode_hints(&avctx,1,0);oh_decode_update_playback_policy(&avctx);
+    if (!ctx.boosted || ctx.smart_fluency_active || ctx.requested_playback_speed!=2)return 0;
+    avcodec_ohcodec_set_decode_hints(&avctx,0,0);oh_decode_update_playback_policy(&avctx);
+    return !ctx.boosted && ctx.smart_fluency_active;
+  case 23:
+    avcodec_ohcodec_set_decode_hints(&avctx,1,0);oh_decode_update_playback_policy(&avctx);
+    failures=1;avcodec_ohcodec_set_decode_hints(&avctx,0,0);oh_decode_update_playback_policy(&avctx);
+    if (!ctx.playback_policy_pending || !ctx.boosted)return 0;
+    now+=250000;oh_decode_update_playback_policy(&avctx);return !ctx.boosted;
+  case 24:
+    ctx.hardware_decoder=false;
+    avcodec_ohcodec_set_decode_hints(&avctx,1,0);oh_decode_update_playback_policy(&avctx);
+    return !attempts;
   case 21: // Broken vendor PTS cannot safely coexist with optional frame dropping.
     ctx.requested_playback_speed=2;ctx.smart_fluency_active=true;ctx.vrr_active=true;
     oh_decode_queue_pts(&ctx,&avctx,100);oh_decode_resolve_output_pts(&ctx,&avctx,0);
@@ -225,7 +331,7 @@ int run(int test) {
   }
   return 0;
 }
-int main(void) {for(int i=0;i<22;i++)if(!run(i))return i+1;return 0;}
+int main(void) {if(!check_disc())return 80;for(int i=0;i<${repair ? 30 : 28};i++)if(!run(i))return i+1;return 0;}
 `);
 if (process.platform === 'win32') {
   const obj = path.resolve(temporary, 'policy.obj'), exe = path.resolve(temporary, 'policy.exe');
@@ -239,4 +345,4 @@ if (process.platform === 'win32') {
   cp.execFileSync(clang, ['-O0', '-fno-builtin', c, '-o', exe], {stdio: 'inherit'});
   cp.execFileSync(exe, [], {stdio: 'inherit'});
 }
-console.log('PASS 22 native policy cases: MV bootstrap/fallback, speed restoration/retry, Surface VRR gating, hardware/legacy gating, valid/broken PTS and bounded drop cleanup.');
+console.log('PASS SACD probe and ' + (repair ? 30 : 28) + ' native policy cases: preroll, frame preservation, MV bootstrap/fallback, speed restoration/retry, Surface VRR gating, hardware/legacy gating, valid/broken PTS and bounded drop cleanup.');

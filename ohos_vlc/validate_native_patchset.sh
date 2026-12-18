@@ -114,6 +114,7 @@ git -C "$WORK_DIR/vlc" apply --check "$ROOT_DIR/patches/0033-vlc-ohaudio-playhea
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch"
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0034-vlc-av3a-vivid.patch"
 git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0035-vlc-ohaudio-resume-clock.patch"
+git -C "$WORK_DIR/vlc" apply "$ROOT_DIR/patches/0036-vlc-ohos-playback.patch"
 cp "$ROOT_DIR/audio/ohos_audio_effects.c" "$ROOT_DIR/audio/ohos_audio_effects.h" "$WORK_DIR/vlc/modules/audio_output/"
 grep -Fq 'libvlc_media_player_set_ohos_audio_effect' "$WORK_DIR/vlc/lib/libvlc.sym"
 grep -Fxq 'libvlc_media_player_get_ohos_audio_effect_max_preset' "$WORK_DIR/vlc/lib/libvlc.sym"
@@ -289,6 +290,7 @@ git -C "$WORK_DIR/ffmpeg" apply --check "$ROOT_DIR/patches/0019-ffmpeg-ohcodec-w
 git -C "$WORK_DIR/ffmpeg" apply "$ROOT_DIR/patches/0019-ffmpeg-ohcodec-wake-for-output.patch"
 git -C "$WORK_DIR/ffmpeg" apply --check "$ROOT_DIR/patches/0020-ffmpeg-ohcodec-content-adaptive-policy.patch"
 git -C "$WORK_DIR/ffmpeg" apply "$ROOT_DIR/patches/0020-ffmpeg-ohcodec-content-adaptive-policy.patch"
+git -C "$WORK_DIR/ffmpeg" apply "$ROOT_DIR/patches/0022-ffmpeg-ohcodec-sacd-avsplus.patch"
 
 grep -q 'ohcodec_buffer.h' "$WORK_DIR/ffmpeg/libavcodec/Makefile"
 grep -q 'av_ohcodec_release_buffer_at_time' "$WORK_DIR/ffmpeg/libavcodec/ohcodec_buffer.h"
@@ -307,7 +309,7 @@ if grep -qE 'OH_SURFACE_MAX_PENDING_INPUTS|surface_input_limit' "$WORK_DIR/ffmpe
 fi
 grep -q 'p += attr->offset' "$WORK_DIR/ffmpeg/libavcodec/ohdec.c"
 grep -q 'Invalid OHCodec output layout' "$WORK_DIR/ffmpeg/libavcodec/ohdec.c"
-grep -q 's->bit_depth > 8 ? AV_PIX_FMT_P010' "$WORK_DIR/ffmpeg/libavcodec/ohdec.c"
+grep -q 'depth > 8 ? AV_PIX_FMT_P010' "$WORK_DIR/ffmpeg/libavcodec/ohdec.c"
 grep -q 'layout_width /= 2' "$WORK_DIR/ffmpeg/libavcodec/ohdec.c"
 grep -q 'pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts' "$WORK_DIR/ffmpeg/libavcodec/ohdec.c"
 grep -q '\[OHCodecPTS\] synthesized missing packet timestamp' "$WORK_DIR/ffmpeg/libavcodec/ohdec.c"
@@ -324,7 +326,17 @@ grep -q 'avcodec_ohcodec_set_video_vrr_allowed' "$WORK_DIR/ffmpeg/libavcodec/avc
 grep -q 'libvlc_media_player_set_ohos_video_vrr_allowed' "$WORK_DIR/vlc/lib/libvlc.sym"
 grep -q 'ohcodec-video-vrr-allowed' "$WORK_DIR/vlc/modules/codec/avcodec/video.c"
 
-node "$ROOT_DIR/test_codec_policy.cjs" "$WORK_DIR/ffmpeg" clang "$WORK_DIR/policy-test"
+grep -q 'avcodec_ohcodec_set_decode_hints' "$WORK_DIR/ffmpeg/libavcodec/avcodec.h"
+grep -q 'avcodec_ohcodec_set_decode_hints' "$WORK_DIR/vlc/modules/codec/avcodec/video.c"
+grep -q 'int8_t bits_to_go;' "$WORK_DIR/ffmpeg/libavcodec/libcavs.c"
+grep -q 'ff_sacd_demuxer' "$WORK_DIR/ffmpeg/libavformat/allformats.c"
+grep -q 'SACDMTOC' "$WORK_DIR/vlc/modules/demux/avformat/demux.c"
+grep -q 'ohaudio_wg_begin' "$WORK_DIR/vlc/modules/audio_output/audiounit_ohos.c"
+node "$ROOT_DIR/test_codec_policy.cjs" "$WORK_DIR/ffmpeg" clang "$WORK_DIR/policy-test" "$WORK_DIR/vlc"
+clang -std=gnu11 -O2 -pthread -Wall -Wextra -Werror \
+    -I"$ROOT_DIR/tests/workgroup-shim" -I"$WORK_DIR/vlc/modules/audio_output" \
+    "$ROOT_DIR/tests/ohaudio-workgroup.c" -o "$WORK_DIR/workgroup-test"
+"$WORK_DIR/workgroup-test"
 node "$ROOT_DIR/test_audio_resume.cjs" "$WORK_DIR/vlc" clang "$WORK_DIR/resume-test"
 node "$ROOT_DIR/test_audio_vivid.cjs" "$WORK_DIR/vlc" clang "$WORK_DIR/vivid-test"
 node "$ROOT_DIR/test_audio_effects.cjs" clang "$WORK_DIR/audio-effects-test"

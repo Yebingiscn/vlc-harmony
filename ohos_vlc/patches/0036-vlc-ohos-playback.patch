@@ -1,0 +1,1040 @@
+diff --git a/include/vlc_fourcc.h b/include/vlc_fourcc.h
+index 1a0da9f..271c864 100644
+--- a/include/vlc_fourcc.h
++++ b/include/vlc_fourcc.h
+@@ -137,6 +137,7 @@
+ #define VLC_CODEC_MSA1            VLC_FOURCC('M','S','A','1')
+ #define VLC_CODEC_TSC2            VLC_FOURCC('T','S','C','2')
+ #define VLC_CODEC_MTS2            VLC_FOURCC('M','T','S','2')
++#define VLC_CODEC_VVC VLC_FOURCC('v','v','c','1')
+ #define VLC_CODEC_HEVC            VLC_FOURCC('h','e','v','c')
+ #define VLC_CODEC_ICOD            VLC_FOURCC('i','c','o','d')
+ #define VLC_CODEC_G2M2            VLC_FOURCC('G','2','M','2')
+@@ -440,6 +441,11 @@
+ #define VLC_CODEC_TRUEHD                     VLC_FOURCC('t','r','h','d')
+ #define VLC_CODEC_DVAUDIO                    VLC_FOURCC('d','v','a','u')
+ #define VLC_CODEC_SPEEX                      VLC_FOURCC('s','p','x',' ')
++#define VLC_CODEC_DST VLC_FOURCC('d','s','t',' ')
++#define VLC_CODEC_DSD_LSBF VLC_FOURCC('d','s','d','l')
++#define VLC_CODEC_DSD_MSBF VLC_FOURCC('d','s','d','m')
++#define VLC_CODEC_DSD_LSBF_PLANAR VLC_FOURCC('d','s','d','p')
++#define VLC_CODEC_DSD_MSBF_PLANAR VLC_FOURCC('d','s','d','q')
+ #define VLC_CODEC_AV3A VLC_FOURCC('a','v','3','a')
+ #define VLC_CODEC_VIVID VLC_FOURCC('v','i','v','d')
+ #define VLC_CODEC_OPUS                       VLC_FOURCC('O','p','u','s')
+diff --git a/modules/audio_output/audiounit_ohos.c b/modules/audio_output/audiounit_ohos.c
+index 6f4cde6..5fc436d 100644
+--- a/modules/audio_output/audiounit_ohos.c
++++ b/modules/audio_output/audiounit_ohos.c
+@@ -33,6 +33,9 @@
+ #include <ohaudio/native_audiostreambuilder.h>
+ #include <hilog/log.h>
+ #include "ohos_audio_effects.h"
++#include "ohaudio_workgroup.h"
++#include <sys/syscall.h>
++#include <unistd.h>
+ 
+ /* Description of the module */
+ static int  Open(vlc_object_t *);
+@@ -151,6 +154,9 @@ struct aout_sys_t {
+     /* Play/Start/Flush/Stop are serialized under VLC's output lock.
+      * The system write callback never touches this graph. */
+     ohos_audio_effects *suite;
++    struct ohaudio_workgroup workgroup;
++    unsigned callback_stride;
++    bool music, slow_poll, release_failed;
+     int suite_preset;
+     bool suite_stereo;
+     bool suite_rendered;
+@@ -241,6 +247,7 @@ static void SetRendererClockRunning(aout_sys_t *sys, enum clock_transition trans
+     vlc_mutex_lock(&queue->lock);
+     queue->clock_epoch++;
+     const bool running = transition != CLOCK_PAUSE;
++    sys->slow_poll = false;
+     queue->clock_sampling = running;
+     queue->clock_timestamp = 0;
+     queue->clock_reset_at = mdate();
+@@ -269,6 +276,10 @@ static void ResetRendererClock(aout_sys_t *sys, bool after_flush)
+     sys->trace_next = sys->trace_expected = 0;
+     queue->submitted_bytes = 0;
+     queue->submitted_until = 0;
++    if (sys->slow_poll && sys->clock_timer && queue->clock_sampling) {
++        sys->slow_poll = false;
++        vlc_timer_schedule(sys->clock_timer, false, 1, VLC_TICK_FROM_MS(AUDIO_CLOCK_POLL_MS));
++    }
+     queue->clock_reset_at = mdate();
+     queue->clock_wait_until = after_flush && sys->clock_timer
+         ? queue->clock_reset_at + VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS) : 0;
+@@ -545,8 +556,7 @@ static size_t audio_queue_size(audio_queue_t *queue)
+ static int32_t OnWriteData(OH_AudioRenderer *renderer, void *userData,
+                           void *buffer, int32_t length)
+ {
+-    audio_output_t *p_aout = (audio_output_t *)userData;
+-    aout_sys_t *p_sys = p_aout->sys;
++    aout_sys_t *p_sys = userData;
+ 
+     if (!p_sys || !buffer || length <= 0)
+         return 0;
+@@ -556,9 +566,25 @@ static int32_t OnWriteData(OH_AudioRenderer *renderer, void *userData,
+     bool has_more_data = false;
+     size_t copied = 0;
+ 
++    struct ohaudio_workgroup *wg = &p_sys->workgroup;
++    bool started = false;
++    if (wg->group && p_sys->callback_stride &&
++        atomic_load_explicit(&wg->state, memory_order_relaxed) != OHAUDIO_WG_FALLBACK) {
++        struct timespec ts;
++        uint64_t start, deadline;
++        if (!clock_gettime(CLOCK_REALTIME, &ts) &&
++            ohaudio_wg_deadline(ts.tv_sec, ts.tv_nsec, length / p_sys->callback_stride,
++                                p_sys->sample_rate, &start, &deadline)) {
++            long tid = syscall(SYS_gettid);
++            if (tid > 0)
++                started = ohaudio_wg_begin(wg, tid, start, deadline);
++        }
++    }
+     copied = audio_queue_drain(&p_sys->queue, (uint8_t*)buffer, length,
+                                &has_more_data);
+ 
++    if (started)
++        ohaudio_wg_end(wg);
+     VLC_UNUSED(has_more_data);
+ 
+     return copied;
+@@ -621,7 +647,8 @@ static int RestartRenderer(audio_output_t *p_aout)
+     StopRendererClock(p_sys);
+     if (p_sys->p_renderer) {
+         OH_AudioRenderer_Stop(p_sys->p_renderer);
+-        OH_AudioRenderer_Release(p_sys->p_renderer);
++        if (OH_AudioRenderer_Release(p_sys->p_renderer) != AUDIOSTREAM_SUCCESS)
++            p_sys->release_failed = true;
+         p_sys->p_renderer = NULL;
+     }
+     if (p_sys->builder) {
+@@ -629,6 +656,8 @@ static int RestartRenderer(audio_output_t *p_aout)
+         p_sys->builder = NULL;
+     }
+ 
++    if (p_sys->release_failed)
++        return VLC_EGENERIC;
+     OH_AudioStream_Result result = OH_AudioStreamBuilder_Create(&p_sys->builder, AUDIOSTREAM_TYPE_RENDERER);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Restart: failed to create builder: %d", result);
+@@ -638,10 +667,12 @@ static int RestartRenderer(audio_output_t *p_aout)
+     OH_AudioStreamBuilder_SetSamplingRate(p_sys->builder, p_sys->sample_rate);
+     OH_AudioStreamBuilder_SetChannelCount(p_sys->builder, p_sys->channels);
+     OH_AudioStreamBuilder_SetSampleFormat(p_sys->builder, p_sys->sample_format);
+-    OH_AudioStreamBuilder_SetRendererInfo(p_sys->builder, AUDIOSTREAM_USAGE_MOVIE);
++    p_sys->callback_stride = p_sys->channels * get_bytes_per_sample(p_aout, p_sys->sample_format);
++    OH_AudioStreamBuilder_SetRendererInfo(p_sys->builder,
++        p_sys->music ? AUDIOSTREAM_USAGE_MUSIC : AUDIOSTREAM_USAGE_MOVIE);
+ 
+     result = OH_AudioStreamBuilder_SetRendererWriteDataCallbackAdvanced(
+-        p_sys->builder, OnWriteData, p_aout);
++        p_sys->builder, OnWriteData, p_sys);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Restart: failed to set advanced write callback: %d",
+                 result);
+@@ -662,7 +693,8 @@ static int RestartRenderer(audio_output_t *p_aout)
+     result = OH_AudioRenderer_Start(p_sys->p_renderer);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Restart: failed to start renderer: %d", result);
+-        OH_AudioRenderer_Release(p_sys->p_renderer);
++        if (OH_AudioRenderer_Release(p_sys->p_renderer) != AUDIOSTREAM_SUCCESS)
++            p_sys->release_failed = true;
+         OH_AudioStreamBuilder_Destroy(p_sys->builder);
+         p_sys->p_renderer = NULL;
+         p_sys->builder = NULL;
+@@ -834,7 +866,8 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+     // Clearing the resources
+     if (p_sys->p_renderer) {
+         OH_AudioRenderer_Stop(p_sys->p_renderer);
+-        OH_AudioRenderer_Release(p_sys->p_renderer);
++        if (OH_AudioRenderer_Release(p_sys->p_renderer) != AUDIOSTREAM_SUCCESS)
++            p_sys->release_failed = true;
+         p_sys->p_renderer = NULL;
+     }
+ 
+@@ -844,6 +877,8 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+     }
+ 
+     // To create an audio stream builder
++    if (p_sys->release_failed)
++        return VLC_EGENERIC;
+     OH_AudioStream_Result result = OH_AudioStreamBuilder_Create(&p_sys->builder, AUDIOSTREAM_TYPE_RENDERER);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Failed to create audio stream builder: %d", result);
+@@ -852,6 +887,12 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+ 
+     // Setting audio parameters
+     ResetEffects(p_aout);
++    char *role = var_InheritString(p_aout, "role");
++    p_sys->music = role && !strcmp(role, "music");
++    free(role);
++    /* Let VLC resample DSD64 PCM to a supported renderer rate. */
++    if (p_fmt->i_rate > 192000)
++        p_fmt->i_rate = p_fmt->i_rate % 44100 == 0 ? 176400 : 192000;
+     p_sys->sample_rate = p_fmt->i_rate;
+     p_sys->channels = aout_FormatNbChannels(p_fmt);
+     p_sys->suite_stereo = p_sys->channels == 2 &&
+@@ -884,10 +925,12 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+     OH_AudioStreamBuilder_SetSamplingRate(p_sys->builder, p_sys->sample_rate);
+     OH_AudioStreamBuilder_SetChannelCount(p_sys->builder, p_sys->channels);
+     OH_AudioStreamBuilder_SetSampleFormat(p_sys->builder, p_sys->sample_format);
+-    OH_AudioStreamBuilder_SetRendererInfo(p_sys->builder, AUDIOSTREAM_USAGE_MOVIE);
++    p_sys->callback_stride = p_sys->channels * get_bytes_per_sample(p_aout, p_sys->sample_format);
++    OH_AudioStreamBuilder_SetRendererInfo(p_sys->builder,
++        p_sys->music ? AUDIOSTREAM_USAGE_MUSIC : AUDIOSTREAM_USAGE_MOVIE);
+ 
+     result = OH_AudioStreamBuilder_SetRendererWriteDataCallbackAdvanced(
+-        p_sys->builder, OnWriteData, p_aout);
++        p_sys->builder, OnWriteData, p_sys);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Failed to set advanced write callback: %d", result);
+         OH_AudioStreamBuilder_Destroy(p_sys->builder);
+@@ -909,7 +952,8 @@ static int Start(audio_output_t *p_aout, audio_sample_format_t *p_fmt)
+     result = OH_AudioRenderer_Start(p_sys->p_renderer);
+     if (result != AUDIOSTREAM_SUCCESS) {
+         msg_Err(p_aout, "Failed to start audio renderer: %d", result);
+-        OH_AudioRenderer_Release(p_sys->p_renderer);
++        if (OH_AudioRenderer_Release(p_sys->p_renderer) != AUDIOSTREAM_SUCCESS)
++            p_sys->release_failed = true;
+         OH_AudioStreamBuilder_Destroy(p_sys->builder);
+         p_sys->p_renderer = NULL;
+         p_sys->builder = NULL;
+@@ -999,7 +1043,8 @@ static void Stop(audio_output_t *p_aout)
+ 
+     if (p_sys->p_renderer) {
+         OH_AudioRenderer_Stop(p_sys->p_renderer);
+-        OH_AudioRenderer_Release(p_sys->p_renderer);
++        if (OH_AudioRenderer_Release(p_sys->p_renderer) != AUDIOSTREAM_SUCCESS)
++            p_sys->release_failed = true;
+         p_sys->p_renderer = NULL;
+     }
+ 
+@@ -1267,6 +1312,8 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+     const bool clock_restarting = !clock_valid && now < queue->clock_wait_until;
+     if (!clock_valid)
+         hardware_delay = p_sys->estimated_hardware_latency + __MAX(queue->submitted_until - now, 0);
++    const bool slow = p_sys->music && !p_sys->vivid && !p_sys->suite_preset &&
++                      clock_valid && now - queue->clock_reset_at >= CLOCK_FREQ;
+     if (queue->resume_at && now - queue->resume_at >= CLOCK_FREQ)
+         queue->resume_at = 0;
+     const bool trace = queue->resume_at && now >= p_sys->trace_next;
+@@ -1301,6 +1348,11 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+         total_delay = 0;
+     }
+ 
++    if (p_sys->clock_timer && slow != p_sys->slow_poll) {
++        p_sys->slow_poll = slow;
++        vlc_timer_schedule(p_sys->clock_timer, false, 1,
++                           VLC_TICK_FROM_MS((slow ? 160 : AUDIO_CLOCK_POLL_MS)));
++    }
+     if (trace)
+         p_sys->trace_expected = now + total_delay;
+     update_delay_statistics(p_sys, total_delay);
+@@ -1352,6 +1404,7 @@ static int Open(vlc_object_t *obj)
+         return VLC_ENOMEM;
+     }
+ 
++    ohaudio_wg_init(&p_sys->workgroup);
+     p_aout->sys = p_sys;
+     var_Create(p_aout, VLC_OHOS_EFFECT_STATUS_VAR, VLC_VAR_INTEGER);
+     p_aout->start = Start;
+@@ -1388,6 +1441,13 @@ static void Close(vlc_object_t *obj)
+     
+     Stop(p_aout);
+     
++    /* A failed Release may leave a callback holding the queue and group. */
++    if (p_sys->release_failed) {
++        msg_Err(obj, "Renderer release failed, retaining callback state");
++        return;
++    }
++    if (!ohaudio_wg_uninit(&p_sys->workgroup, true))
++        msg_Warn(obj, "Audio workgroup release deferred");
+     audio_queue_destroy(&p_sys->queue);
+     vlc_cond_destroy(&p_sys->drain_cond);
+ 
+diff --git a/modules/audio_output/ohaudio_workgroup.h b/modules/audio_output/ohaudio_workgroup.h
+new file mode 100644
+index 0000000..2985638
+--- /dev/null
++++ b/modules/audio_output/ohaudio_workgroup.h
+@@ -0,0 +1,203 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <dlfcn.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdatomic.h>
++#include <ohaudio/native_audio_resource_manager.h>
++
++enum ohaudio_wg_state { OHAUDIO_WG_UNAVAILABLE, OHAUDIO_WG_READY,
++                       OHAUDIO_WG_ACTIVE, OHAUDIO_WG_FALLBACK };
++enum ohaudio_wg_error { OHAUDIO_WG_LOAD = 1, OHAUDIO_WG_MANAGER,
++    OHAUDIO_WG_CREATE, OHAUDIO_WG_ADD, OHAUDIO_WG_REMOVE,
++    OHAUDIO_WG_START, OHAUDIO_WG_STOP, OHAUDIO_WG_RELEASE };
++
++struct ohaudio_wg_api {
++    __typeof__(OH_AudioManager_GetAudioResourceManager) *manager;
++    __typeof__(OH_AudioResourceManager_CreateWorkgroup) *create;
++    __typeof__(OH_AudioResourceManager_ReleaseWorkgroup) *release;
++    __typeof__(OH_AudioWorkgroup_AddCurrentThread) *add;
++    __typeof__(OH_AudioWorkgroup_RemoveThread) *remove;
++    __typeof__(OH_AudioWorkgroup_Start) *start;
++    __typeof__(OH_AudioWorkgroup_Stop) *stop;
++};
++
++struct ohaudio_workgroup {
++    struct ohaudio_wg_api api;
++    void *library;
++    OH_AudioResourceManager *manager;
++    OH_AudioWorkgroup *group;
++    // Callback-owned, protected against overlapping callbacks by a try-gate.
++    uint64_t owner;
++    int32_t token;
++    bool joined, disabled, in_cycle;
++    atomic_bool busy;
++    atomic_int state, error_stage, error_code;
++    uint64_t cycles, registrations;
++};
++
++static inline void ohaudio_wg_fail(struct ohaudio_workgroup *w, int stage, int code)
++{
++    w->disabled = true;
++    atomic_store_explicit(&w->error_code, code, memory_order_relaxed);
++    atomic_store_explicit(&w->error_stage, stage, memory_order_relaxed);
++    atomic_store_explicit(&w->state, OHAUDIO_WG_FALLBACK, memory_order_release);
++}
++
++// The official Start API uses system-clock epoch milliseconds, not mp_time_ns.
++// Request duration is only a conservative budget, not hardware presentation
++// time. Leave 10% (at least 1ms) for handoff; don't boost sub-ms/invalid requests.
++static inline bool ohaudio_wg_deadline(int64_t seconds, long nanos,
++    int frames, int rate, uint64_t *start, uint64_t *deadline)
++{
++    if (seconds <= 0 || nanos < 0 || nanos >= 1000000000L ||
++        frames <= 0 || rate <= 0 || (uint64_t)seconds > UINT64_MAX / 1000)
++        return false;
++    uint64_t period = (uint64_t)frames * 1000 / (uint32_t)rate;
++    if (period < 2) return false;
++    // Long/offloaded buffers must not request an excessively long CPU boost.
++    if (period > 100) period = 100;
++    uint64_t margin = period / 10;
++    if (!margin) margin = 1;
++    uint64_t fractional = (uint64_t)nanos / 1000000;
++    uint64_t base = (uint64_t)seconds * 1000;
++    if (base > UINT64_MAX - fractional) return false;
++    base += fractional;
++    if (base > UINT64_MAX - (period - margin)) return false;
++    *start = base;
++    *deadline = base + period - margin;
++    return true;
++}
++
++// Called only before callbacks exist. No new DT_NEEDED or direct new API refs.
++static inline bool ohaudio_wg_init(struct ohaudio_workgroup *w)
++{
++    *w = (struct ohaudio_workgroup){0};
++    atomic_init(&w->busy, false);
++    atomic_init(&w->state, OHAUDIO_WG_UNAVAILABLE);
++    atomic_init(&w->error_stage, 0);
++    atomic_init(&w->error_code, 0);
++    w->library = dlopen("libohaudio.so", RTLD_NOW | RTLD_LOCAL);
++    if (!w->library) goto missing;
++#define WG_LOAD(field, name) do { \
++    w->api.field = (__typeof__(w->api.field))dlsym(w->library, #name); \
++    if (!w->api.field) goto missing; \
++} while (0)
++    WG_LOAD(manager, OH_AudioManager_GetAudioResourceManager);
++    WG_LOAD(create, OH_AudioResourceManager_CreateWorkgroup);
++    WG_LOAD(release, OH_AudioResourceManager_ReleaseWorkgroup);
++    WG_LOAD(add, OH_AudioWorkgroup_AddCurrentThread);
++    WG_LOAD(remove, OH_AudioWorkgroup_RemoveThread);
++    WG_LOAD(start, OH_AudioWorkgroup_Start);
++    WG_LOAD(stop, OH_AudioWorkgroup_Stop);
++#undef WG_LOAD
++    int res = w->api.manager(&w->manager);
++    if (res != AUDIOCOMMON_RESULT_SUCCESS || !w->manager) {
++        ohaudio_wg_fail(w, OHAUDIO_WG_MANAGER, res);
++        return false;
++    }
++    res = w->api.create(w->manager, "vlc-ohaudio", &w->group);
++    if (res != AUDIOCOMMON_RESULT_SUCCESS || !w->group) {
++        ohaudio_wg_fail(w, OHAUDIO_WG_CREATE, res);
++        return false;
++    }
++    atomic_store_explicit(&w->state, OHAUDIO_WG_READY, memory_order_release);
++    return true;
++missing:
++    if (w->library) dlclose(w->library);
++    w->library = NULL;
++    w->disabled = true;
++    atomic_store_explicit(&w->error_stage, OHAUDIO_WG_LOAD, memory_order_relaxed);
++    return false;
++}
++
++// Returns true only for a successfully started cycle. Caller then MUST end it.
++// An overlapping callback skips scheduling hints without waiting for the gate.
++static inline bool ohaudio_wg_begin(struct ohaudio_workgroup *w, uint64_t owner,
++                                   uint64_t start, uint64_t deadline)
++{
++    if (!w->group || !owner || deadline <= start) return false;
++    bool expected = false;
++    if (!atomic_compare_exchange_strong_explicit(&w->busy, &expected, true,
++            memory_order_acquire, memory_order_relaxed)) return false;
++    if (w->disabled) goto skip;
++    int res;
++    if (w->joined && w->owner != owner) {
++        res = w->api.remove(w->group, w->token);
++        if (res != AUDIOCOMMON_RESULT_SUCCESS) {
++            ohaudio_wg_fail(w, OHAUDIO_WG_REMOVE, res);
++            goto skip;
++        }
++        w->joined = false;
++    }
++    if (!w->joined) {
++        res = w->api.add(w->group, &w->token);
++        if (res != AUDIOCOMMON_RESULT_SUCCESS) {
++            ohaudio_wg_fail(w, OHAUDIO_WG_ADD, res);
++            goto skip;
++        }
++        w->joined = true;
++        w->owner = owner;
++        w->registrations++;
++    }
++    res = w->api.start(w->group, start, deadline);
++    if (res != AUDIOCOMMON_RESULT_SUCCESS) {
++        // A failed system operation can be partially applied. Balance once,
++        // then keep this AO on the unmodified output path without frame retries.
++        w->in_cycle = w->api.stop(w->group) != AUDIOCOMMON_RESULT_SUCCESS;
++        ohaudio_wg_fail(w, OHAUDIO_WG_START, res);
++        goto skip;
++    }
++    w->in_cycle = true;
++    w->cycles++;
++    if (atomic_load_explicit(&w->state, memory_order_relaxed) != OHAUDIO_WG_ACTIVE)
++        atomic_store_explicit(&w->state, OHAUDIO_WG_ACTIVE, memory_order_release);
++    return true;
++skip:
++    atomic_store_explicit(&w->busy, false, memory_order_release);
++    return false;
++}
++
++static inline void ohaudio_wg_end(struct ohaudio_workgroup *w)
++{
++    int res = w->api.stop(w->group);
++    w->in_cycle = res != AUDIOCOMMON_RESULT_SUCCESS;
++    if (w->in_cycle) ohaudio_wg_fail(w, OHAUDIO_WG_STOP, res);
++    atomic_store_explicit(&w->busy, false, memory_order_release);
++}
++
++// Only after the renderer has successfully released all callbacks. On failed
++// quiescence/release, pin the library and group instead of freeing live state.
++static inline bool ohaudio_wg_uninit(struct ohaudio_workgroup *w, bool quiesced)
++{
++    if (!quiesced || atomic_load_explicit(&w->busy, memory_order_acquire))
++        return false;
++    if (w->group) {
++        if (w->in_cycle) {
++            int res = w->api.stop(w->group);
++            w->in_cycle = res != AUDIOCOMMON_RESULT_SUCCESS;
++            if (w->in_cycle) {
++                ohaudio_wg_fail(w, OHAUDIO_WG_STOP, res);
++                return false;
++            }
++        }
++        if (w->joined) {
++            int res = w->api.remove(w->group, w->token);
++            if (res == AUDIOCOMMON_RESULT_SUCCESS) w->joined = false;
++            // Releasing the entire group is still required if a departed
++            // renderer thread no longer has a valid membership token.
++        }
++        int res = w->api.release(w->manager, w->group);
++        if (res != AUDIOCOMMON_RESULT_SUCCESS) {
++            ohaudio_wg_fail(w, OHAUDIO_WG_RELEASE, res);
++            return false;
++        }
++        w->group = NULL;
++        w->joined = false;
++    }
++    if (w->library) dlclose(w->library);
++    w->library = NULL;
++    w->disabled = true;
++    return true;
++}
+diff --git a/modules/codec/avcodec/avcodec.c b/modules/codec/avcodec/avcodec.c
+index 737d3f2..6e7eb42 100644
+--- a/modules/codec/avcodec/avcodec.c
++++ b/modules/codec/avcodec/avcodec.c
+@@ -305,24 +305,35 @@ AVCodecContext *ffmpeg_AllocContext( decoder_t *p_dec,
+                                        strcmp( psz_hw, "disabled" ) != 0);
+              const char *ohos_hw_name = NULL;
+              if( use_ohos_hw ) switch( i_codec_id )
+- 	         {
+- 	             case AV_CODEC_ID_H264:
+-                     ohos_hw_name = "h264_ohcodec";
+- 	                 break;
+- 	             case AV_CODEC_ID_HEVC:
+-                     ohos_hw_name = "hevc_ohcodec";
+- 	                 break;
+- 	             default:
+- 	                 break;
+- 	         }
+- 	         if( ohos_hw_name )
+- 	         {
+- 	             p_codec = avcodec_find_decoder_by_name( ohos_hw_name );
+- 	             if( p_codec )
+- 	                 msg_Dbg( p_dec, "using OHOS hardware decoder: %s", ohos_hw_name );
+- 	             else
+- 	                 msg_Dbg( p_dec, "OHOS hardware decoder %s not available, falling back", ohos_hw_name );
+- 	         }
++             {
++                 case AV_CODEC_ID_H264: ohos_hw_name = "h264_ohcodec"; break;
++                 case AV_CODEC_ID_HEVC: ohos_hw_name = "hevc_ohcodec"; break;
++                 case AV_CODEC_ID_AV1: ohos_hw_name = "av1_ohcodec"; break;
++                 case AV_CODEC_ID_VP9: ohos_hw_name = "vp9_ohcodec"; break;
++                 case AV_CODEC_ID_VP8: ohos_hw_name = "vp8_ohcodec"; break;
++                 case AV_CODEC_ID_MPEG2VIDEO: ohos_hw_name = "mpeg2video_ohcodec"; break;
++                 case AV_CODEC_ID_MPEG4: ohos_hw_name = "mpeg4_ohcodec"; break;
++                 case AV_CODEC_ID_H263: ohos_hw_name = "h263_ohcodec"; break;
++                 case AV_CODEC_ID_VVC: ohos_hw_name = "vvc_ohcodec"; break;
++                 case AV_CODEC_ID_VC1: ohos_hw_name = "vc1_ohcodec"; break;
++                 case AV_CODEC_ID_WMV3: ohos_hw_name = "wmv3_ohcodec"; break;
++                 case AV_CODEC_ID_MJPEG: ohos_hw_name = "mjpeg_ohcodec"; break;
++                 case AV_CODEC_ID_RV30: ohos_hw_name = "rv30_ohcodec"; break;
++                 case AV_CODEC_ID_RV40: ohos_hw_name = "rv40_ohcodec"; break;
++                 case AV_CODEC_ID_DVVIDEO: ohos_hw_name = "dvvideo_ohcodec"; break;
++                 case AV_CODEC_ID_MSVIDEO1: ohos_hw_name = "msvideo1_ohcodec"; break;
++                 case AV_CODEC_ID_CINEPAK: ohos_hw_name = "cinepak_ohcodec"; break;
++                 case AV_CODEC_ID_MPEG1VIDEO: ohos_hw_name = "mpeg1video_ohcodec"; break;
++                 default: break;
++             }
++             if (ohos_hw_name && avcodec_ohcodec_has_hardware(i_codec_id,
++                     p_dec->fmt_in.i_original_fourcc ? p_dec->fmt_in.i_original_fourcc :
++                                                       p_dec->fmt_in.i_codec))
++             {
++                 p_codec = avcodec_find_decoder_by_name(ohos_hw_name);
++                 if (p_codec)
++                     msg_Dbg(p_dec, "using OHOS hardware decoder: %s", ohos_hw_name);
++             }
+              free( psz_hw );
+ #endif
+         if (!p_codec) {
+diff --git a/modules/codec/avcodec/dts_pts_repair.h b/modules/codec/avcodec/dts_pts_repair.h
+new file mode 100644
+index 0000000..82fb0ad
+--- /dev/null
++++ b/modules/codec/avcodec/dts_pts_repair.h
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#include <math.h>
++
++// Narrow fallback for CFR packets incorrectly muxed with PTS == DTS.
++// Packet evidence alone is not sufficient: normal low-delay video has that
++// property too. Require repeated decoded PTS regressions near the start.
++struct mp_dts_pts_repair {
++    bool active, rejected;
++    unsigned packets, regressions;
++    uint64_t frames;
++    double step, last_packet, first, last_raw;
++};
++
++static inline void mp_dts_pts_reset(struct mp_dts_pts_repair *s)
++{
++    // A seek restarts counting at the first decoded frame, not the seek target.
++    // Keep the diagnosis so preroll is decoded without dropping any frames.
++    bool active = s->active;
++    *s = (struct mp_dts_pts_repair){.active = active};
++}
++
++static inline void mp_dts_pts_packet(struct mp_dts_pts_repair *s,
++                                    double pts, double dts, double duration,
++                                    double fps, bool valid)
++{
++    if (s->rejected)
++        return;
++    double step = fps > 0 ? 1.0 / fps : 0;
++    double tolerance = step * 0.001 + 0.000002;
++    if (!valid || !isfinite(pts) || !isfinite(dts) ||
++        !isfinite(step) || step <= 0 || !isfinite(duration) ||
++        fabs(pts - dts) > tolerance ||
++        fabs(duration - step) > tolerance ||
++        (s->packets && (fabs(step - s->step) > tolerance ||
++                       fabs(dts - s->last_packet - step) > tolerance)))
++    {
++        s->rejected = true;
++        s->active = false;
++        return;
++    }
++    s->step = step;
++    s->last_packet = dts;
++    if (s->packets < 1000000)
++        s->packets++;
++}
++
++static inline bool mp_dts_pts_no_drop(const struct mp_dts_pts_repair *s)
++{
++    return !s->rejected && (s->active || (s->packets && s->frames < 64));
++}
++
++static inline double mp_dts_pts_frame(struct mp_dts_pts_repair *s,
++                                     double pts, bool valid)
++{
++    if (s->rejected)
++        return pts;
++    if (!valid || !isfinite(pts)) {
++        s->rejected = true;
++        s->active = false;
++        return pts;
++    }
++    if (!s->frames)
++        s->first = pts;
++    if (s->frames && pts < s->last_raw - s->step * 0.5)
++        s->regressions++;
++    s->last_raw = pts;
++    if (!s->active && s->frames < 64 && s->packets >= 8 &&
++        s->regressions >= 2)
++        s->active = true;
++    // Keep the original epoch rather than permanently preserving the bad
++    // startup timestamps. Activation may correct backwards once; subsequent
++    // frames have an exact cadence with no accumulated floating-point drift.
++    double result = s->active && s->step > 0
++                  ? s->first + s->frames * s->step : pts;
++    s->frames++;
++    return result;
++}
+diff --git a/modules/codec/avcodec/fourcc.c b/modules/codec/avcodec/fourcc.c
+index 7f83393..1490655 100644
+--- a/modules/codec/avcodec/fourcc.c
++++ b/modules/codec/avcodec/fourcc.c
+@@ -238,6 +238,7 @@ static const struct vlc_avcodec_fourcc video_codecs[] =
+     { VLC_CODEC_G2M3, AV_CODEC_ID_G2M },
+     /* AV_CODEC_ID_WEBP */
+     { VLC_CODEC_HNM4_VIDEO, AV_CODEC_ID_HNM4_VIDEO },
++    { VLC_CODEC_VVC, AV_CODEC_ID_VVC },
+     { VLC_CODEC_HEVC, AV_CODEC_ID_HEVC },
+ 
+     { VLC_CODEC_FIC , AV_CODEC_ID_FIC },
+@@ -462,6 +463,11 @@ static const struct vlc_avcodec_fourcc audio_codecs[] =
+     { VLC_CODEC_RALF, AV_CODEC_ID_RALF },
+     { VLC_CODEC_INDEO_AUDIO, AV_CODEC_ID_IAC },
+     /* AV_CODEC_ID_ILBC */
++    { VLC_CODEC_DST, AV_CODEC_ID_DST },
++    { VLC_CODEC_DSD_LSBF, AV_CODEC_ID_DSD_LSBF },
++    { VLC_CODEC_DSD_MSBF, AV_CODEC_ID_DSD_MSBF },
++    { VLC_CODEC_DSD_LSBF_PLANAR, AV_CODEC_ID_DSD_LSBF_PLANAR },
++    { VLC_CODEC_DSD_MSBF_PLANAR, AV_CODEC_ID_DSD_MSBF_PLANAR },
+     { VLC_CODEC_AV3A, AV_CODEC_ID_AVS3DA },
+     { VLC_CODEC_OPUS, AV_CODEC_ID_OPUS },
+     /* AV_CODEC_ID_COMFORT_NOISE */
+diff --git a/modules/codec/avcodec/video.c b/modules/codec/avcodec/video.c
+index 764382f..34676b4 100644
+--- a/modules/codec/avcodec/video.c
++++ b/modules/codec/avcodec/video.c
+@@ -58,6 +58,7 @@
+ #include "../../packetizer/av1_obu.h"
+ #include "../../packetizer/av1.h"
+ #include "../codec/cc.h"
++#include "dts_pts_repair.h"
+ 
+ /*****************************************************************************
+  * decoder_sys_t : decoder descriptor
+@@ -76,6 +77,8 @@ struct decoder_sys_t
+     /* for frame skipping algo */
+     bool b_hurry_up;
+     bool b_show_corrupted;
++    struct mp_dts_pts_repair repair;
++    bool ohos_preroll;
+     bool b_from_preroll;
+     bool b_hardware_only;
+     enum AVDiscard i_skip_frame;
+@@ -184,6 +187,8 @@ static void ohos_update_playback_speed(decoder_t *p_dec)
+         strcmp(codec->wrapper_name, "ohcodec") != 0)
+         return;
+ 
++    avcodec_ohcodec_set_decode_hints(p_sys->p_context, p_sys->ohos_preroll,
++                                     mp_dts_pts_no_drop(&p_sys->repair));
+     avcodec_ohcodec_set_video_vrr_allowed(p_sys->p_context,
+         var_InheritBool(p_dec, "ohcodec-video-vrr-allowed"));
+ 
+@@ -554,6 +559,11 @@ static int OpenVideoCodec( decoder_t *p_dec )
+             av_buffer_unref( &ctx->hw_frames_ctx );
+             av_buffer_unref( &ctx->hw_device_ctx );
+             ctx->pix_fmt = AV_PIX_FMT_NONE;
++            /* Do not carry OHCodec's single-thread constraint into software. */
++            int threads = var_InheritInteger(p_dec, "avcodec-threads");
++            ctx->thread_count = threads > 0 ? __MIN(threads, 16) : __MIN(vlc_GetCPUCount(), 6);
++            if (ctx->thread_type & FF_THREAD_FRAME)
++                p_dec->i_extra_picture_buffers = 2 * ctx->thread_count;
+ 
+             post_mt( p_sys );
+             ret = ffmpeg_OpenCodec( p_dec, ctx, fallback );
+@@ -739,7 +749,9 @@ static int InitVideoDecCommon( decoder_t *p_dec )
+     p_sys->b_from_preroll = false;
+     p_sys->b_draining = false;
+ #ifdef HAVE_OHOS
++    p_sys->repair = (struct mp_dts_pts_repair){0};
+     p_sys->i_ohos_last_display_rate = -1;
++    p_sys->ohos_preroll = true;
+     if (p_sys->p_codec && p_sys->p_codec->wrapper_name &&
+         strcmp(p_sys->p_codec->wrapper_name, "ohcodec") == 0)
+         msg_Info(p_dec, "OHCodec Surface frames use VLC vout timing; refresh-rate=system-managed");
+@@ -1037,6 +1049,10 @@ static void Flush( decoder_t *p_dec )
+     decoder_sys_t *p_sys = p_dec->p_sys;
+     AVCodecContext *p_context = p_sys->p_context;
+ 
++#ifdef HAVE_OHOS
++    p_sys->ohos_preroll = true;
++    mp_dts_pts_reset(&p_sys->repair);
++#endif
+     msg_Dbg(p_dec, "[OHOS-DBG] Flush: called, pix_fmt=%d, late_frames=%d",
+             p_context->pix_fmt, p_sys->i_late_frames);
+ 
+@@ -1369,6 +1385,8 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+     }
+ 
+ #ifdef HAVE_OHOS
++    if (p_block && (p_block->i_flags & BLOCK_FLAG_PREROLL))
++        p_sys->ohos_preroll = true;
+     ohos_update_playback_speed(p_dec);
+ #endif
+ 
+@@ -1376,7 +1394,8 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+         return NULL;
+ 
+     current_time = mdate();
+-    if( p_dec->b_frame_drop_allowed &&  check_block_being_late( p_sys, p_block, current_time) )
++    const bool preserve = mp_dts_pts_no_drop(&p_sys->repair);
++    if( !preserve && !p_sys->ohos_preroll && p_dec->b_frame_drop_allowed && check_block_being_late( p_sys, p_block, current_time) )
+     {
+         msg_Err( p_dec, "more than 5 seconds of late video -> "
+                  "dropping frame (computer too slow ?)" );
+@@ -1410,7 +1429,7 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+ 
+         /* Check also if we should/can drop the block and move to next block
+             as trying to catchup the speed*/
+-        if( p_dec->b_frame_drop_allowed &&
++        if( !preserve && !p_sys->ohos_preroll && p_dec->b_frame_drop_allowed &&
+             check_frame_should_be_dropped( p_sys, p_context, &b_need_output_picture ) )
+         {
+             if( p_block )
+@@ -1419,7 +1438,9 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+             return NULL;
+         }
+     }
+-    if( !b_need_output_picture )
++    if (preserve || p_sys->ohos_preroll)
++        p_context->skip_frame = AVDISCARD_DEFAULT;
++    else if( !b_need_output_picture )
+     {
+         p_context->skip_frame = __MAX( p_context->skip_frame,
+                                               AVDISCARD_NONREF );
+@@ -1483,9 +1504,6 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+                             p_block->i_flags, (long long)pkt->pts);
+                 }
+ 
+-                /* Make sure we don't reuse the same timestamps twice */
+-                p_block->i_pts =
+-                p_block->i_dts = VLC_TICK_INVALID;
+             }
+             else /* start drain */
+             {
+@@ -1526,6 +1544,8 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+              * below before retrying the unconsumed packet. Flushing here
+              * discards reference frames and repeatedly restarts priming. */
+             i_used = ret != AVERROR(EAGAIN) ? pkt->size : 0;
++            if (i_used && p_block)
++                p_block->i_pts = p_block->i_dts = VLC_TICK_INVALID;
+             av_packet_free( &pkt );
+         }
+ 
+@@ -1596,6 +1616,13 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+         if (ohos_is_surface_frame(frame) && frame->pts != AV_NOPTS_VALUE)
+             i_pts = frame->pts;
+ #endif
++        if (p_sys->repair.packets && !p_sys->repair.rejected) {
++            const double repaired = mp_dts_pts_frame(&p_sys->repair,
++                (double)i_pts / CLOCK_FREQ, i_pts > VLC_TICK_INVALID &&
++                !(frame->flags & AV_FRAME_FLAG_CORRUPT));
++            if (p_sys->repair.active && repaired > 0 && repaired < (double)INT64_MAX / CLOCK_FREQ)
++                i_pts = llround(repaired * CLOCK_FREQ);
++        }
+         if (i_pts == AV_NOPTS_VALUE )
+             i_pts = frame->pkt_dts;
+ 
+@@ -1611,6 +1638,9 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+         update_late_frame_count( p_dec, p_block, current_time, i_pts, i_next_pts);
+ 
+ #ifdef HAVE_OHOS
++        if (i_pts > VLC_TICK_INVALID && !(frame->flags & AV_FRAME_FLAG_CORRUPT) &&
++            (!p_block || !(p_block->i_flags & BLOCK_FLAG_PREROLL)))
++            p_sys->ohos_preroll = false;
+         if (ohos_is_surface_frame(frame))
+         {
+             const bool corrupted = p_dec->b_frame_drop_allowed &&
+@@ -1849,6 +1879,16 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+ 
+ static int DecodeVideo( decoder_t *p_dec, block_t *p_block )
+ {
++    if (p_block) {
++        const video_format_t *fmt = &p_dec->fmt_in.video;
++        const double fps = fmt->i_frame_rate_base
++            ? (double)fmt->i_frame_rate / fmt->i_frame_rate_base : 0;
++        mp_dts_pts_packet(&p_dec->p_sys->repair,
++            (double)p_block->i_pts / CLOCK_FREQ, (double)p_block->i_dts / CLOCK_FREQ,
++            (double)p_block->i_length / CLOCK_FREQ, fps,
++            p_block->i_pts > VLC_TICK_INVALID && p_block->i_dts > VLC_TICK_INVALID &&
++            !(p_block->i_flags & (BLOCK_FLAG_CORRUPTED | BLOCK_FLAG_DISCONTINUITY)));
++    }
+     block_t **pp_block = p_block ? &p_block : NULL;
+     picture_t *p_pic;
+     bool error = false;
+diff --git a/modules/demux/adaptive/adaptive.cpp b/modules/demux/adaptive/adaptive.cpp
+index d603cc5..38fb880 100644
+--- a/modules/demux/adaptive/adaptive.cpp
++++ b/modules/demux/adaptive/adaptive.cpp
+@@ -205,9 +205,15 @@ static int Open(vlc_object_t *p_obj)
+     bool dashmime = DASHManager::mimeMatched(mimeType);
+     bool smoothmime = SmoothManager::mimeMatched(mimeType);
+ 
+-    if(!dashmime && !smoothmime && HLSManager::isHTTPLiveStreaming(p_demux->s))
++    const vlc_tick_t probe_start = mdate();
++    const bool hls = !dashmime && !smoothmime && HLSManager::isHTTPLiveStreaming(p_demux->s);
++    if(hls)
+     {
++        const vlc_tick_t parse_start = mdate();
+         p_manager = HandleHLS(p_demux, playlisturl, logic);
++        msg_Dbg(p_demux, "[PlaybackStage] HLS probe=%lld us parse=%lld us success=%d",
++                (long long)(parse_start - probe_start), (long long)(mdate() - parse_start),
++                p_manager != nullptr);
+     }
+     else
+     {
+diff --git a/modules/demux/avformat/demux.c b/modules/demux/avformat/demux.c
+index df0c7d0..c630daf 100644
+--- a/modules/demux/avformat/demux.c
++++ b/modules/demux/avformat/demux.c
+@@ -205,11 +205,13 @@ int avformat_OpenDemux( vlc_object_t *p_this )
+     AVProbeData   pd = { };
+     AVF_MAYBE_CONST AVInputFormat *fmt = NULL;
+     int64_t       i_start_time = -1;
+-    bool          b_can_seek;
++    bool          b_can_seek = false;
+     char         *psz_url;
+     const uint8_t *peek;
+     int           error;
+ 
++    /* An ISO without a filename (fd://) still has a master TOC at sector 510.
++     * Only extend probing for disc candidates after ordinary probes fail. */
+     /* Init Probe data */
+     pd.buf_size = vlc_stream_Peek( p_demux->s, &peek, 2048 + 213 );
+     if( pd.buf_size <= 0 )
+@@ -257,6 +259,15 @@ int avformat_OpenDemux( vlc_object_t *p_this )
+ 
+     free( pd.buf );
+ 
++    if (!fmt && b_can_seek && psz_url &&
++        (!strncmp(psz_url, "fd://", 5) || strcasestr(psz_url, ".iso"))) {
++        const size_t required = 510 * 2064 + 12 + 8;
++        ssize_t bytes = vlc_stream_Peek(p_demux->s, &peek, required);
++        if ((bytes >= 510 * 2048 + 8 && !memcmp(peek + 510 * 2048, "SACDMTOC", 8)) ||
++            (bytes >= (ssize_t)required && !memcmp(peek + required - 8, "SACDMTOC", 8)))
++            fmt = av_find_input_format("sacd");
++    }
++
+     if( fmt == NULL )
+     {
+         msg_Dbg( p_demux, "couldn't guess format" );
+diff --git a/modules/demux/mkv/matroska_segment_parse.cpp b/modules/demux/mkv/matroska_segment_parse.cpp
+index 2ba240f..b1a2bb2 100644
+--- a/modules/demux/mkv/matroska_segment_parse.cpp
++++ b/modules/demux/mkv/matroska_segment_parse.cpp
+@@ -1621,6 +1621,10 @@ bool matroska_segment_c::TrackInit( mkv_track_t * p_tk )
+             vars.p_fmt->i_codec = VLC_CODEC_MP4V;
+             fill_extra_data( vars.p_tk, 0 );
+         }
++        S_CASE("V_MPEGI/ISO/VVC") {
++            vars.p_tk->fmt.i_codec = VLC_CODEC_VVC;
++            fill_extra_data( vars.p_tk, 0 );
++        }
+         S_CASE("V_MPEGH/ISO/HEVC") {
+             vars.p_tk->fmt.i_codec = VLC_CODEC_HEVC;
+ 
+diff --git a/modules/demux/mp4/essetup.c b/modules/demux/mp4/essetup.c
+index 271ce5f..f30c2fe 100644
+--- a/modules/demux/mp4/essetup.c
++++ b/modules/demux/mp4/essetup.c
+@@ -528,6 +528,22 @@ int SetupVideoES( demux_t *p_demux, mp4_track_t *p_track, MP4_Box_t *p_sample )
+             break;
+         }
+ 
++        case VLC_CODEC_VVC:
++        case VLC_FOURCC('v','v','i','1'):
++        {
++            MP4_Box_t *config = MP4_BoxGet(p_sample, "vvcC");
++            p_track->fmt.i_codec = VLC_CODEC_VVC;
++            if (config && config->data.p_binary && config->data.p_binary->i_blob > 4) {
++                /* vvcC is a full box. Skip version and flags. */
++                size_t size = config->data.p_binary->i_blob - 4;
++                p_track->fmt.p_extra = malloc(size);
++                if (p_track->fmt.p_extra) {
++                    memcpy(p_track->fmt.p_extra, config->data.p_binary->p_blob + 4, size);
++                    p_track->fmt.i_extra = size;
++                }
++            }
++            break;
++        }
+         case ATOM_av01:
+         {
+             static_assert(ATOM_av01 == VLC_CODEC_AV1, "VLC_CODEC_AV1 != ATOM_av01");
+diff --git a/modules/demux/mp4/libmp4.c b/modules/demux/mp4/libmp4.c
+index aa092a7..2516833 100644
+--- a/modules/demux/mp4/libmp4.c
++++ b/modules/demux/mp4/libmp4.c
+@@ -4580,6 +4580,7 @@ static const struct
+     { ATOM_avcC,    MP4_ReadBox_avcC,         ATOM_avc1 },
+     { ATOM_avcC,    MP4_ReadBox_avcC,         ATOM_avc3 },
+     { ATOM_apvC,    MP4_ReadBox_Binary,       ATOM_apv1 },
++    { VLC_FOURCC('v','v','c','C'), MP4_ReadBox_Binary, 0 },
+     { ATOM_hvcC,    MP4_ReadBox_Binary,       0 },
+     { ATOM_vpcC,    MP4_ReadBox_vpcC,         ATOM_vp08 },
+     { ATOM_vpcC,    MP4_ReadBox_vpcC,         ATOM_vp09 },
+@@ -4715,6 +4716,8 @@ static const struct
+ 
+     { ATOM_jpeg,    MP4_ReadBox_sample_vide,  ATOM_stsd },
+     { ATOM_vc1,     MP4_ReadBox_sample_vide,  ATOM_stsd },
++    { VLC_CODEC_VVC, MP4_ReadBox_sample_vide, ATOM_stsd },
++    { VLC_FOURCC('v','v','i','1'), MP4_ReadBox_sample_vide, ATOM_stsd },
+     { ATOM_av01,    MP4_ReadBox_sample_vide,  ATOM_stsd },
+     { ATOM_avc1,    MP4_ReadBox_sample_vide,  ATOM_stsd },
+     { ATOM_avc3,    MP4_ReadBox_sample_vide,  ATOM_stsd },
+diff --git a/modules/demux/mpeg/ts_psi.c b/modules/demux/mpeg/ts_psi.c
+index 10816e5..6c8c08b 100644
+--- a/modules/demux/mpeg/ts_psi.c
++++ b/modules/demux/mpeg/ts_psi.c
+@@ -1439,6 +1439,9 @@ static void PIDFillFormat( demux_t *p_demux, ts_stream_t *p_pes,
+     case 0x24:  /* HEVC */
+         es_format_Change( fmt, VIDEO_ES, VLC_CODEC_HEVC );
+         break;
++    case 0x33: /* H.266/VVC */
++        es_format_Change( fmt, VIDEO_ES, VLC_CODEC_VVC );
++        break;
+     case 0x42:  /* CAVS (Chinese AVS) */
+         es_format_Change( fmt, VIDEO_ES, VLC_CODEC_CAVS );
+         break;
+diff --git a/src/audio_output/aout_internal.h b/src/audio_output/aout_internal.h
+index ee40a33..2e3edfa 100644
+--- a/src/audio_output/aout_internal.h
++++ b/src/audio_output/aout_internal.h
+@@ -80,6 +80,8 @@ typedef struct
+         vlc_tick_t end; /**< Last seen PTS */
+         unsigned resamp_start_drift; /**< Resampler drift absolute value */
+         int resamp_type; /**< Resampler mode (FIXME: redundant / resampling) */
++        int last_input_rate;
++        vlc_tick_t rate_drain_until;
+         bool discontinuity;
+     } sync;
+ 
+diff --git a/src/audio_output/dec.c b/src/audio_output/dec.c
+index 92262a0..f60bb5f 100644
+--- a/src/audio_output/dec.c
++++ b/src/audio_output/dec.c
+@@ -108,6 +108,8 @@ error:
+ 
+ 
+     owner->sync.end = VLC_TICK_INVALID;
++    owner->sync.last_input_rate = 0;
++    owner->sync.rate_drain_until = 0;
+     owner->sync.resamp_type = AOUT_RESAMPLING_NONE;
+     owner->sync.discontinuity = true;
+     aout_OutputUnlock (p_aout);
+@@ -169,6 +171,8 @@ static int aout_CheckReady (audio_output_t *aout)
+ 
+         msg_Dbg (aout, "restarting filters...");
+         owner->sync.end = VLC_TICK_INVALID;
++        owner->sync.last_input_rate = 0;
++        owner->sync.rate_drain_until = 0;
+         owner->sync.resamp_type = AOUT_RESAMPLING_NONE;
+ 
+         if (owner->mixer_format.i_format)
+@@ -280,6 +284,8 @@ static void aout_DecSynchronize (audio_output_t *aout, vlc_tick_t dec_pts,
+ 
+         aout_StopResampling (aout);
+         owner->sync.end = VLC_TICK_INVALID;
++        owner->sync.last_input_rate = 0;
++        owner->sync.rate_drain_until = 0;
+         owner->sync.discontinuity = true;
+ 
+         /* Now the output might be too early... Recheck. */
+@@ -411,8 +417,21 @@ int aout_DecPlay (audio_output_t *aout, block_t *block, int input_rate)
+         aout_volume_Amplify (owner->volume, block);
+     }
+ 
+-    /* Drift correction */
+-    aout_DecSynchronize (aout, block->i_pts, input_rate);
++    /* PCM already queued by the previous tempo filter is in wall time.
++     * Let it drain before correcting drift against the new input clock.
++     * Vivid applies one renderer-wide speed, so it has no mixed PCM queue. */
++    if (owner->sync.discontinuity || owner->mixer_format.i_format == VLC_CODEC_VIVID)
++        owner->sync.rate_drain_until = 0;
++    else if (owner->sync.last_input_rate && owner->sync.last_input_rate != input_rate) {
++        vlc_tick_t pending = 0;
++        owner->sync.rate_drain_until = 0;
++        if (!aout_OutputTimeGet(aout, &pending) && pending > 0)
++            owner->sync.rate_drain_until = mdate() + __MIN(pending, CLOCK_FREQ / 2);
++        aout_StopResampling(aout);
++    }
++    owner->sync.last_input_rate = input_rate;
++    if (!owner->sync.rate_drain_until || mdate() >= owner->sync.rate_drain_until)
++        aout_DecSynchronize (aout, block->i_pts, input_rate);
+ 
+     /* Output */
+     owner->sync.end = block->i_pts + block->i_length + 1;
+@@ -444,6 +463,8 @@ void aout_DecChangePause (audio_output_t *aout, bool paused, vlc_tick_t date)
+     aout_owner_t *owner = aout_owner (aout);
+ 
+     aout_OutputLock (aout);
++    if (owner->sync.rate_drain_until)
++        owner->sync.rate_drain_until += paused ? -date : date;
+     if (owner->sync.end != VLC_TICK_INVALID)
+     {
+         if (paused)
+@@ -462,6 +483,8 @@ void aout_DecFlush (audio_output_t *aout, bool wait)
+ 
+     aout_OutputLock (aout);
+     owner->sync.end = VLC_TICK_INVALID;
++    owner->sync.last_input_rate = 0;
++    owner->sync.rate_drain_until = 0;
+     if (owner->mixer_format.i_format)
+     {
+         if (wait)
+diff --git a/src/misc/fourcc_list.h b/src/misc/fourcc_list.h
+index 2bb49f3..5d774c6 100644
+--- a/src/misc/fourcc_list.h
++++ b/src/misc/fourcc_list.h
+@@ -227,6 +227,8 @@ static const staticentry_t p_list_video[] = {
+         A("SVQ3"),
+ 
+     /* HEVC / H.265 */
++    B(VLC_CODEC_VVC, "H.266/VVC"),
++        A("vvi1"),
+     B(VLC_CODEC_HEVC, "MPEG-H Part2/HEVC (H.265)"),
+         A("hevc"),
+         A("HEVC"),
+@@ -1455,6 +1457,11 @@ static const staticentry_t p_list_audio[] = {
+         A("vorb"),
+         A("vor1"),
+ 
++    B(VLC_CODEC_DST, "Direct Stream Transfer"),
++    B(VLC_CODEC_DSD_LSBF, "DSD LSBF"),
++    B(VLC_CODEC_DSD_MSBF, "DSD MSBF"),
++    B(VLC_CODEC_DSD_LSBF_PLANAR, "DSD LSBF_PLANAR"),
++    B(VLC_CODEC_DSD_MSBF_PLANAR, "DSD MSBF_PLANAR"),
+     B(VLC_CODEC_AV3A, "AVS3 Audio Vivid"),
+     B(VLC_CODEC_VIVID, "Audio Vivid PCM with metadata"),
+     B(VLC_CODEC_OPUS, "Opus Audio"),

@@ -303,6 +303,7 @@ function install_vlc_patches()
     cp -f "$ROOT_DIR/patches/0033-vlc-ohaudio-playhead.patch" "$vlc_recipe_dir/" || return 1
     cp -f "$ROOT_DIR/patches/0034-vlc-av3a-vivid.patch" "$vlc_recipe_dir/" || return 1
     cp -f "$ROOT_DIR/patches/0035-vlc-ohaudio-resume-clock.patch" "$vlc_recipe_dir/" || return 1
+    cp -f "$ROOT_DIR/patches/0036-vlc-ohos-playback.patch" "$vlc_recipe_dir/" || return 1
     cp -f "$ROOT_DIR/audio/ohos_audio_effects.c" "$ROOT_DIR/audio/ohos_audio_effects.h" "$vlc_recipe_dir/" || return 1
     return 0
 }
@@ -375,6 +376,7 @@ function install_ffmpeg_patches()
     cp -f "$ROOT_DIR/patches/0018-ffmpeg-ohcodec-synthesize-missing-timestamps.patch" "$ffmpeg_recipe_dir/" || return 1
     cp -f "$ROOT_DIR/patches/0019-ffmpeg-ohcodec-wake-for-output.patch" "$ffmpeg_recipe_dir/" || return 1
     cp -f "$ROOT_DIR/patches/0020-ffmpeg-ohcodec-content-adaptive-policy.patch" "$ffmpeg_recipe_dir/" || return 1
+    cp -f "$ROOT_DIR/patches/0022-ffmpeg-ohcodec-sacd-avsplus.patch" "$ffmpeg_recipe_dir/" || return 1
     cp -f "$ROOT_DIR/patches/0021-ffmpeg-av3a-vivid.patch" "$ffmpeg_recipe_dir/" || return 1
     return 0
 }

@@ -4,13 +4,14 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const [root, clang, dir] = process.argv.slice(2);
 const src = fs.readFileSync(path.join(root, 'modules/audio_output/audiounit_ohos.c'), 'utf8').replaceAll('\r', '');
-function section(begin, end) {
-    const i = src.indexOf(begin);
-    const j = src.indexOf(end, i);
+function section(begin, end, source = src) {
+    const i = source.indexOf(begin);
+    const j = source.indexOf(end, i);
     if (i < 0 || j < 0) throw Error('Missing OHAudio section ' + begin);
-    return src.slice(i, j);
+    return source.slice(i, j);
 }
 fs.mkdirSync(dir, {recursive: true});
+const syncSource = fs.readFileSync(path.join(root, 'src/audio_output/dec.c'), 'utf8');
 const c = path.join(dir, 'resume.c');
 const win = process.platform === 'win32';
 const exe = path.resolve(dir, win ? 'resume.exe' : 'resume');
@@ -50,7 +51,7 @@ ${section('// Audio data queue structure', '// delay statistics structure')}
 typedef struct {
     audio_queue_t queue;
     unsigned sample_rate;
-    int p_renderer, clock_timer, is_initialized, is_playing, vivid;
+    int p_renderer, clock_timer, is_initialized, is_playing, vivid, slow_poll, music, suite_preset;
     float vivid_speed;
     vlc_tick_t estimated_hardware_latency, last_write_time;
     vlc_tick_t trace_next, trace_expected;
@@ -76,7 +77,45 @@ ${section('static void RecordResumeCallback(', 'static bool audio_queue_push(')}
 ${section('static void Pause(', 'static void Flush(')}
 ${section('static int TimeGet(', 'static int Open(')}
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+static struct {
+    struct { int discontinuity, last_input_rate; vlc_tick_t rate_drain_until; } sync;
+    struct { int i_format; } mixer_format;
+} state, *owner = &state;
+static vlc_tick_t queued;
+static int corrections;
+#define VLC_CODEC_VIVID 7
+#define aout_OutputTimeGet(a,d) ((*(d) = queued), queued < 0)
+#define aout_StopResampling(a) ((void)0)
+#define aout_DecSynchronize(a,p,r) (++corrections)
+#ifndef __MIN
+#define __MIN(x,y) ((x)<(y)?(x):(y))
+#endif
+static void change_rate(int input_rate) {
+    ${section('/* PCM already queued', '/* Output */', syncSource)}
+}
 int main(void) {
+    now_us = 1000000;
+    change_rate(1000);
+    queued = 120000;
+    change_rate(500);
+    CHECK(corrections == 1 && owner->sync.rate_drain_until == 1120000);
+    now_us += 120000;
+    change_rate(500);
+    CHECK(corrections == 2);
+    queued = 900000;
+    change_rate(1000);
+    CHECK(owner->sync.rate_drain_until == now_us + CLOCK_FREQ / 2);
+    queued = -1;
+    change_rate(750);
+    CHECK(corrections == 3 && !owner->sync.rate_drain_until);
+    queued = 90000;
+    owner->mixer_format.i_format = VLC_CODEC_VIVID;
+    change_rate(500);
+    CHECK(corrections == 4);
+    owner->mixer_format.i_format = 0;
+    owner->sync.discontinuity = 1;
+    change_rate(1000);
+    CHECK(corrections == 5);
     audio_queue_t *q = &sys.queue;
     vlc_tick_t delay;
     now_us = 1000000;
@@ -140,6 +179,16 @@ int main(void) {
     now_us = q->resume_at + CLOCK_FREQ;
     TimeGet(&out, &delay);
     CHECK(!q->resume_at && !sys.trace_expected);
+    sys.music = 1;
+    sample_us = now_us;
+    pos = 52800;
+    SampleRendererClock(&out);
+    TimeGet(&out, &delay);
+    CHECK(sys.slow_poll);
+    sys.suite_preset = 1;
+    TimeGet(&out, &delay);
+    CHECK(!sys.slow_poll);
+    sys.suite_preset = sys.music = 0;
     Pause(&out, true, 0);
     Pause(&out, false, 0);
     sample_us = now_us;
@@ -191,4 +240,4 @@ if (win) {
     cp.execFileSync(clang, [...flags, '-o', exe]);
 }
 cp.execFileSync(exe);
-console.log('PASS OHAudio resume clock, stale samples, queue preservation, timeout, flush and renderer errors');
+console.log('PASS PCM rate transitions, OHAudio resume clock, stale samples, queue preservation, timeout, flush and renderer errors');

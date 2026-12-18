@@ -52,7 +52,8 @@ prepare() {
             0017-ffmpeg-ohcodec-handle-p010-buffer-output.patch \
             0018-ffmpeg-ohcodec-synthesize-missing-timestamps.patch \
             0019-ffmpeg-ohcodec-wake-for-output.patch \
-            0020-ffmpeg-ohcodec-content-adaptive-policy.patch
+            0020-ffmpeg-ohcodec-content-adaptive-policy.patch \
+            0022-ffmpeg-ohcodec-sacd-avsplus.patch
         do
             git -C $builddir apply --check "../$patch_name" || return -1
             git -C $builddir apply "../$patch_name" || return -1
@@ -112,7 +113,7 @@ build() {
         cd $OLDPWD
         return 1
     fi
-    for component in AV3A_OH_DECODER AV3A_PARSER AV3A_DEMUXER
+    for component in AV3A_OH_DECODER AV3A_PARSER AV3A_DEMUXER SACD_DEMUXER DSF_DEMUXER IFF_DEMUXER
     do
         grep -q "^#define CONFIG_${component} 1$" config_components.h || {
             echo "ERROR: FFmpeg $component unavailable" >> "$buildlog"
@@ -120,7 +121,7 @@ build() {
             return 1
         }
     done
-    for decoder in H264_OH HEVC_OH LIBDAV1D
+    for decoder in H264_OH HEVC_OH AV1_OH VP9_OH VP8_OH MPEG2VIDEO_OH MPEG4_OH VVC_OH LIBDAV1D CAVS DST DSD_MSBF DSD_LSBF_PLANAR
     do
         if ! grep -Eq "^#define CONFIG_${decoder}_DECODER 1$" config_components.h
         then

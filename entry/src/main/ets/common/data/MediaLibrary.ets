@@ -89,7 +89,7 @@ interface PersistedVideo {
  * 能力替换约定:VLC 原生 medialibrary(C/C++)→ 用 photoAccessHelper(视频)+ fs(音频)扫描真实设备媒体。
  * 【非 mock】:返回设备上真实存在的媒体;无媒体/无权限时返回空列表(UI 按规格显示空态)。
  */
-const AUDIO_EXTS: string[] = ['mp3', 'aac', 'flac', 'av3a', 'ogg', 'wav', 'm4a', 'wma', 'opus'];
+const AUDIO_EXTS: string[] = ['mp3', 'aac', 'flac', 'av3a', 'dsf', 'dff', 'ogg', 'wav', 'm4a', 'wma', 'opus'];
 const VIDEO_EXTS: string[] =
   ['mp4', 'mkv', 'avi', 'mov', 'webm', 'ts', 'iso', '3gp', 'wmv', 'flv', 'm4v', 'mpg', 'mpeg', 'm2ts', 'vob'];
 
@@ -1839,7 +1839,7 @@ export class MediaLibrary {
     const arr: FavItem[] = MediaLibrary.storageItems.map(item => ({
       title: item.title,
       subtitle: item.subtitle,
-      iconType: item.uri.toLowerCase().match(/\.(mp3|flac|av3a|ogg|wav|aac|m4a|wma|opus)$/i) ? 'audio' : 'video',
+      iconType: item.uri.toLowerCase().match(/\.(mp3|flac|av3a|dsf|dff|ogg|wav|aac|m4a|wma|opus)$/i) ? 'audio' : 'video',
       uri: item.uri,
       artworkPath: item.artworkPath,
     } as FavItem));

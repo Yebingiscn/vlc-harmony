@@ -125,6 +125,7 @@ struct MediaEntry {
     libvlc_media_t *media = nullptr;
     int ownedFd = -1;
     uint32_t libHandle = 0;
+    bool music = false;
 };
 
 enum class SeekKind {
@@ -209,8 +210,9 @@ void RunSeekWorker(const std::shared_ptr<SeekWorker> &worker)
             worker->lastAppliedAt = std::chrono::steady_clock::now();
             worker->hasInFlight = false;
         }
-        OH_LOG_DEBUG(LOG_APP, "seek applied serial=%{public}llu kind=%{public}d",
-                     static_cast<unsigned long long>(request.serial), static_cast<int>(request.kind));
+        OH_LOG_DEBUG(LOG_APP, "seek submitted serial=%{public}llu kind=%{public}d targetMs=%{public}lld position=%{public}f",
+                     static_cast<unsigned long long>(request.serial), static_cast<int>(request.kind),
+                     static_cast<long long>(request.timeMs), static_cast<double>(request.position));
     }
     libvlc_media_player_release(worker->mp);
 }
@@ -242,11 +244,14 @@ void QueueSeek(const std::shared_ptr<SeekWorker> &worker, SeekKind kind, int64_t
         if (worker->hasPending && sameTarget(worker->pending)) {
             return;
         }
-        if (worker->hasInFlight && sameTarget(worker->inFlight)) {
+        // Only deduplicate against the newest request. An older A must not
+        // suppress the final A when B is pending or already in flight.
+        if (!worker->hasPending && worker->hasInFlight && sameTarget(worker->inFlight)) {
             return;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (worker->hasLastApplied && sameTarget(worker->lastApplied) &&
+        if (!worker->hasPending && !worker->hasInFlight &&
+            worker->hasLastApplied && sameTarget(worker->lastApplied) &&
             now - worker->lastAppliedAt < std::chrono::milliseconds(250)) {
             return;
         }
@@ -1294,6 +1299,10 @@ napi_value MediaAddOption(napi_env env, napi_callback_info info)
     if (me == nullptr || me->media == nullptr || option.empty()) {
         return Bool(env, false);
     }
+    if (option == ":role=music" || option == ":role=video") {
+        me->music = option == ":role=music";
+        return Bool(env, true);
+    }
     libvlc_media_add_option(me->media, option.c_str());
     return Bool(env, true);
 }
@@ -1535,6 +1544,7 @@ napi_value MediaPlayerSetMedia(napi_env env, napi_callback_info info)
     }
     libvlc_media_player_t *mp = nullptr;
     libvlc_media_t *media = nullptr;
+    bool music = false;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         PlayerEntry *pe = FindPlayerLocked(ph);
@@ -1544,9 +1554,11 @@ napi_value MediaPlayerSetMedia(napi_env env, napi_callback_info info)
         }
         mp = pe->mp;
         media = me->media;
+        music = me->music;
         pe->mediaHandle = mh;
     }
     // Outside g_mtx: set_media can emit media/player events.
+    libvlc_media_player_set_role(mp, music ? libvlc_role_Music : libvlc_role_Video);
     libvlc_media_player_set_media(mp, media);
     return Bool(env, true);
 }
