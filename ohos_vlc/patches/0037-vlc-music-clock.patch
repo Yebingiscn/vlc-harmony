@@ -1,0 +1,175 @@
+diff --git a/modules/audio_output/audiounit_ohos.c b/modules/audio_output/audiounit_ohos.c
+index 5fc436d..e83d305 100644
+--- a/modules/audio_output/audiounit_ohos.c
++++ b/modules/audio_output/audiounit_ohos.c
+@@ -77,6 +77,7 @@ typedef struct {
+     uint64_t submitted_bytes;
+     uint64_t clock_epoch;
+     uint64_t clock_position;
++    bool music_clock; /* Published by the output thread under queue->lock. */
+     vlc_tick_t clock_timestamp;
+     vlc_tick_t clock_reset_at;
+     vlc_tick_t clock_wait_until;
+@@ -165,6 +166,18 @@ struct aout_sys_t {
+ 
+ static vlc_tick_t vlc_tick_from_samples(uint64_t samples, uint32_t sample_rate);
+ 
++static bool MusicClock(const aout_sys_t *sys)
++{
++    return sys->music && !sys->vivid && !sys->suite_preset;
++}
++
++/* A screen-off music renderer may batch timestamps for several hundred ms.
++ * Keep the sample lifetime separate from the initial correction hold. */
++static vlc_tick_t ClockHold(const aout_sys_t *sys)
++{
++    return VLC_TICK_FROM_MS((MusicClock(sys) ? 1000 : AUDIO_CLOCK_STALE_MS));
++}
++
+ static void SampleRendererClock(void *opaque)
+ {
+     audio_output_t *aout = opaque;
+@@ -186,7 +199,7 @@ static void SampleRendererClock(void *opaque)
+ 
+     const vlc_tick_t timestamp = timestamp_ns / 1000;
+     const vlc_tick_t now = mdate();
+-    if (timestamp > now || now - timestamp > VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS))
++    if (timestamp > now || now - timestamp >= VLC_TICK_FROM_MS(2000))
+         return;
+ 
+     vlc_tick_t recovery = -1;
+@@ -199,12 +212,15 @@ static void SampleRendererClock(void *opaque)
+     const bool awaiting_progress = now < queue->clock_wait_until &&
+                                    (uint64_t)position <= queue->clock_position;
+     if (!awaiting_progress && queue->clock_sampling &&
++        (queue->music_clock || now - timestamp <= VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS)) &&
+         epoch == queue->clock_epoch && frame_bytes > 0 &&
++        (!queue->music_clock || !queue->clock_timestamp ||
++         ((uint64_t)position != queue->clock_position && timestamp > queue->clock_timestamp)) &&
+         timestamp >= queue->clock_reset_at && timestamp >= queue->clock_timestamp &&
+         (uint64_t)position <= queue->submitted_bytes / frame_bytes) {
+         /* The first post-resume position can include progress between the
+          * last poll and Pause. Require progress between two new samples. */
+-        if (queue->resume_at && now < queue->clock_wait_until) {
++        if ((queue->resume_at || queue->music_clock) && now < queue->clock_wait_until) {
+             bool advanced = queue->probe_timestamp &&
+                 timestamp > queue->probe_timestamp &&
+                 (uint64_t)position > queue->probe_position;
+@@ -219,6 +235,17 @@ static void SampleRendererClock(void *opaque)
+                 return;
+             }
+         }
++        /* Ignore a single backwards sample. Rebase only when a second
++         * sample advances on the new route, not on a stale duplicate. */
++        if (queue->music_clock && (uint64_t)position < queue->clock_position &&
++            (!queue->probe_timestamp || timestamp <= queue->probe_timestamp ||
++             (uint64_t)position <= queue->probe_position)) {
++            queue->probe_position = position;
++            queue->probe_timestamp = timestamp;
++            vlc_mutex_unlock(&queue->lock);
++            return;
++        }
++        queue->probe_timestamp = 0;
+         /* The device can reset its playhead when the output route changes. */
+         if ((uint64_t)position < queue->clock_position)
+             queue->submitted_bytes = (uint64_t)position * frame_bytes;
+@@ -233,7 +260,7 @@ static void SampleRendererClock(void *opaque)
+     vlc_mutex_unlock(&queue->lock);
+     if (recovery >= 0)
+         msg_Dbg(aout, "OHAudio playhead ready %" PRId64 " ms after %s",
+-                recovery / 1000, resumed ? "resume" : "flush");
++                recovery / 1000, resumed ? "resume" : "start/flush");
+ }
+ 
+ enum clock_transition { CLOCK_INITIAL_START, CLOCK_PAUSE, CLOCK_RESUME };
+@@ -250,6 +277,7 @@ static void SetRendererClockRunning(aout_sys_t *sys, enum clock_transition trans
+     sys->slow_poll = false;
+     queue->clock_sampling = running;
+     queue->clock_timestamp = 0;
++    queue->music_clock = MusicClock(sys);
+     queue->clock_reset_at = mdate();
+     queue->resume_at = transition == CLOCK_RESUME ? queue->clock_reset_at : 0;
+     queue->probe_timestamp = 0;
+@@ -258,8 +286,8 @@ static void SetRendererClockRunning(aout_sys_t *sys, enum clock_transition trans
+     queue->short_writes = 0;
+     sys->trace_next = sys->trace_expected = 0;
+     /* Preserve queued and submitted frames. Only defer drift correction. */
+-    queue->clock_wait_until = transition == CLOCK_RESUME
+-        ? queue->clock_reset_at + VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS) : 0;
++    queue->clock_wait_until = running && (transition == CLOCK_RESUME || MusicClock(sys))
++        ? queue->clock_reset_at + ClockHold(sys) : 0;
+     vlc_mutex_unlock(&queue->lock);
+     vlc_timer_schedule(sys->clock_timer, false, running ? 1 : 0,
+                        VLC_TICK_FROM_MS(AUDIO_CLOCK_POLL_MS));
+@@ -280,9 +308,10 @@ static void ResetRendererClock(aout_sys_t *sys, bool after_flush)
+         sys->slow_poll = false;
+         vlc_timer_schedule(sys->clock_timer, false, 1, VLC_TICK_FROM_MS(AUDIO_CLOCK_POLL_MS));
+     }
++    queue->music_clock = MusicClock(sys);
+     queue->clock_reset_at = mdate();
+     queue->clock_wait_until = after_flush && sys->clock_timer
+-        ? queue->clock_reset_at + VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS) : 0;
++        ? queue->clock_reset_at + ClockHold(sys) : 0;
+     vlc_mutex_unlock(&queue->lock);
+ }
+ 
+@@ -301,21 +330,26 @@ static void StopRendererClock(aout_sys_t *sys)
+     sys->clock_timer = NULL;
+ }
+ 
+-static bool RendererClockDelay(const audio_queue_t *queue, unsigned rate,
++static bool RendererClockDelay(const audio_queue_t *queue, unsigned rate, bool music,
+                                vlc_tick_t now, vlc_tick_t *delay)
+ {
+     const size_t frame_bytes = rate ? queue->bytes_per_second / rate : 0;
+     if (frame_bytes == 0 || queue->clock_timestamp == 0 || now < queue->clock_timestamp ||
+-        now - queue->clock_timestamp > VLC_TICK_FROM_MS(AUDIO_CLOCK_STALE_MS))
++        now - queue->clock_timestamp > VLC_TICK_FROM_MS((music ? 2000 : AUDIO_CLOCK_STALE_MS)))
+         return false;
+ 
+     const uint64_t submitted = queue->submitted_bytes / frame_bytes;
+-    if (submitted < queue->clock_position || submitted - queue->clock_position > rate)
++    if (submitted < queue->clock_position)
+         return false;
+ 
+     const uint64_t pending = submitted - queue->clock_position;
+     const uint64_t elapsed_frames = (uint64_t)(now - queue->clock_timestamp) * rate / CLOCK_FREQ;
+-    *delay = vlc_tick_from_samples(pending - __MIN(pending, elapsed_frames), rate);
++    /* Validate the extrapolated backlog, not all frames written since a
++     * batched sample. Never extrapolate a zero playhead. */
++    const uint64_t remaining = pending - __MIN(pending, elapsed_frames);
++    if ((music ? remaining : pending) > rate || !queue->clock_position)
++        return false;
++    *delay = vlc_tick_from_samples(remaining, rate);
+     return true;
+ }
+ 
+@@ -1308,11 +1342,25 @@ static int TimeGet(audio_output_t *p_aout, vlc_tick_t *delay)
+         ? (vlc_tick_t)(queue->total_size + ohos_effects_pending(p_sys->suite)) * CLOCK_FREQ /
+           queue->bytes_per_second : 0;
+     const vlc_tick_t now = mdate();
+-    const bool clock_valid = RendererClockDelay(queue, p_sys->sample_rate, now, &hardware_delay);
++    const bool music = MusicClock(p_sys);
++    queue->music_clock = music;
++    const bool clock_valid = RendererClockDelay(queue, p_sys->sample_rate, music, now, &hardware_delay);
+     const bool clock_restarting = !clock_valid && now < queue->clock_wait_until;
+-    if (!clock_valid)
++    if (!clock_valid) {
+         hardware_delay = p_sys->estimated_hardware_latency + __MAX(queue->submitted_until - now, 0);
+-    const bool slow = p_sys->music && !p_sys->vivid && !p_sys->suite_preset &&
++        if (music && queue->bytes_per_second && p_sys->sample_rate) {
++            /* Count only actual PCM handed to OHAudio. Bound unknown device
++             * buffering to 250 ms and let the estimate drain on idle. */
++            const uint64_t frame_size = queue->bytes_per_second / p_sys->sample_rate;
++            const uint64_t played = queue->clock_position * frame_size;
++            const uint64_t pending = queue->submitted_bytes - __MIN(queue->submitted_bytes, played);
++            const vlc_tick_t buffered = (vlc_tick_t)__MIN(pending, queue->bytes_per_second / 4)
++                                        * CLOCK_FREQ / queue->bytes_per_second;
++            const vlc_tick_t idle = __MAX(now - queue->submitted_until, 0);
++            hardware_delay = __MAX(hardware_delay, buffered - idle);
++        }
++    }
++    const bool slow = music &&
+                       clock_valid && now - queue->clock_reset_at >= CLOCK_FREQ;
+     if (queue->resume_at && now - queue->resume_at >= CLOCK_FREQ)
+         queue->resume_at = 0;

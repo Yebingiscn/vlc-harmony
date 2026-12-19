@@ -261,6 +261,21 @@ export class PlaybackService {
     return PlaybackService.getInstance().snapshot();
   }
 
+  /** 在播放器页面恢复订阅前只读取一次原生进度，保留正在进行的 seek。 */
+  static refreshAudioProgress(): void {
+    const service = PlaybackService.instance;
+    if (!service || !service.player || service.state !== PlayState.PLAYING ||
+      service.audioSeekTarget >= 0 || !(service.playAsAudio || service.getCurrent()?.type === 1)) {
+      return;
+    }
+    try {
+      const position = service.player.getTime();
+      if (position >= 0) { service.position = position; }
+    } catch (e) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, '[VLC] foreground progress unavailable');
+    }
+  }
+
   static addListener(l: PlaybackListener): void {
     PlaybackService.getInstance().addListener(l);
   }

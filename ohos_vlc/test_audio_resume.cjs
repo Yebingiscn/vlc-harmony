@@ -71,7 +71,7 @@ static int OH_AudioRenderer_GetAudioTimestampInfo(int r, int64_t *p, int64_t *ts
     *ts = sample_us * 1000;
     return 0;
 }
-${section('static void SampleRendererClock(', 'static void StartRendererClock(')}
+${section('static bool MusicClock(', 'static void StartRendererClock(')}
 ${section('static bool RendererClockDelay(', 'static void ResetEffects(')}
 ${section('static void RecordResumeCallback(', 'static bool audio_queue_push(')}
 ${section('static void Pause(', 'static void Flush(')}
@@ -220,6 +220,46 @@ int main(void) {
     pos = 960;
     SampleRendererClock(&out);
     CHECK(!q->resume_at && !q->clock_wait_until && q->clock_position == 960);
+    /* Screen-off track change: 192 kHz stereo float PCM, delayed playhead. */
+    sys.music = 1;
+    sys.sample_rate = 192000;
+    q->bytes_per_second = 192000 * 8;
+    q->total_size = 0;
+    ResetRendererClock(&sys, false);
+    SetRendererClockRunning(&sys, CLOCK_INITIAL_START);
+    CHECK(TimeGet(&out, &delay) == VLC_EGENERIC);
+    ResetRendererClock(&sys, true);
+    q->submitted_bytes = 192000 * 8;
+    now_us += 668000;
+    sample_us = now_us;
+    pos = 0;
+    SampleRendererClock(&out);
+    CHECK(TimeGet(&out, &delay) == VLC_EGENERIC);
+    pos = 120000;
+    SampleRendererClock(&out);
+    CHECK(TimeGet(&out, &delay) == VLC_EGENERIC);
+    sample_us = now_us += 40000;
+    pos += 7680;
+    SampleRendererClock(&out);
+    CHECK(TimeGet(&out, &delay) == 0 && delay == 335000);
+    now_us += 1200000;
+    q->submitted_bytes += 230400 * 8;
+    CHECK(TimeGet(&out, &delay) == 0 && delay == 335000);
+    pos = 123;
+    sample_us = now_us;
+    SampleRendererClock(&out);
+    CHECK(q->clock_position == 127680 && q->submitted_bytes == 422400 * 8);
+    now_us += 900000;
+    q->submitted_until = now_us;
+    CHECK(TimeGet(&out, &delay) == 0 && delay == 250000);
+    now_us += 300000;
+    CHECK(TimeGet(&out, &delay) == 0 && delay == 30000);
+    ResetRendererClock(&sys, true);
+    now_us += CLOCK_FREQ;
+    q->submitted_bytes = 19200 * 8;
+    q->submitted_until = now_us;
+    CHECK(TimeGet(&out, &delay) == 0 && delay == 100000);
+    sys.music = 0;
     pause_error = 1;
     Pause(&out, true, 0);
     CHECK(sys.is_playing && q->clock_sampling);

@@ -67,6 +67,7 @@ prepare() {
         git apply ../0034-vlc-av3a-vivid.patch >> "$publicbuildlog" 2>&1 &&
         git apply ../0035-vlc-ohaudio-resume-clock.patch >> "$publicbuildlog" 2>&1 &&
         git apply ../0036-vlc-ohos-playback.patch >> "$publicbuildlog" 2>&1 &&
+        git apply ../0037-vlc-music-clock.patch >> "$publicbuildlog" 2>&1 &&
         cp ../ohos_audio_effects.c ../ohos_audio_effects.h modules/audio_output/ || {
             cd "$OLDPWD"
             return 1

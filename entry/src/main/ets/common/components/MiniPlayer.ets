@@ -1,3 +1,4 @@
+import { AppContext } from '../data/AppContext';
 import { PlayState } from '../models/MediaModels';
 import { PlaybackListener, PlaybackService, PlaybackState } from '../data/PlaybackService';
 import { AudioPlayerRoute, NavController } from '../data/NavController';
@@ -20,6 +21,7 @@ class MiniPlayerVM implements PlaybackListener {
   @Trace hasCurrent: boolean = false;
 
   onChange(s: PlaybackState): void {
+    if (!AppContext.isForeground) { return; }
     const cur = PlaybackService.getCurrent();
     const lower = cur?.uri?.toLowerCase() ?? '';
     const isAudio = AUDIO_EXTS.some(e => lower.endsWith(e));
@@ -126,13 +128,24 @@ export struct MiniPlayer {
     }
   }
 
+  private readonly visibilityChanged = (visible: boolean): void => {
+    if (visible) {
+      this.vm.lyrics.start();
+      this.vm.onChange(PlaybackService.snapshot());
+    } else {
+      this.vm.lyrics.dispose();
+    }
+  };
+
   aboutToAppear(): void {
+    AppContext.onVisibility(this.visibilityChanged);
     this.vm.lyrics.start();
     this.vm.onChange(PlaybackService.snapshot());
     PlaybackService.addListener(this.vm);
   }
 
   aboutToDisappear(): void {
+    AppContext.offVisibility(this.visibilityChanged);
     PlaybackService.removeListener(this.vm);
     this.vm.lyrics.dispose();
     this.resetDrag();

@@ -1,3 +1,4 @@
+import { AppContext } from '../common/data/AppContext';
 import { UiFeedback } from '../common/utils/UiFeedback';
 import { BOTTOM_SHEET_TOP_CORNERS, NATIVE_BOTTOM_SHEET_RADIUS } from '../common/constants/BottomSheetStyle';
 import { PlaybackListener, PlaybackMode, PlaybackService, PlaybackState } from '../common/data/PlaybackService';
@@ -95,7 +96,7 @@ class AudioPlayerViewModel implements PlaybackListener {
   @Trace globalSpeedEnabled: boolean = false;
   @Trace locked: boolean = false;
   /** A-B 循环回调：到 B 点时跳回 A。由 Page 层注入。 */
-  onAbLoopCheck: (() => void) | null = null;
+  onAbLoopCheck: ((position: number) => void) | null = null;
   onProgress: (() => void) | null = null;
   private playbackRequest: Promise<void> | null = null;
   private lastRecordedUri: string = '';
@@ -129,8 +130,18 @@ class AudioPlayerViewModel implements PlaybackListener {
       return;
     }
     this.waitingForUri = '';
+    if (s.state === PlayState.PLAYING && s.title.length > 0 && uri.length > 0 && uri !== this.lastRecordedUri) {
+      this.lastRecordedUri = uri;
+      void PlaybackHistory.record(uri, s.title, s.duration, s.artworkPath,
+        cur?.artistName ?? '', cur?.albumName ?? '', 'audio');
+    }
+    if (!AppContext.isForeground) {
+      if (uri === this.uri && PlaybackService.getInstance().getAudioSeekTarget() < 0) {
+        this.onAbLoopCheck?.(s.position);
+      }
+      return;
+    }
     this.uri = uri;
-    const prev: PlayState = this.state;
     this.state = s.state;
     this.duration = s.duration;
     this.position = s.position;
@@ -144,14 +155,8 @@ class AudioPlayerViewModel implements PlaybackListener {
     this.speed = s.speed;
     this.globalSpeedEnabled = s.globalSpeedEnabled;
     this.onProgress?.();
-    if (s.state === PlayState.PLAYING && prev !== PlayState.PLAYING && this.title.length > 0 &&
-      uri.length > 0 && uri !== this.lastRecordedUri) {
-      this.lastRecordedUri = uri;
-      void PlaybackHistory.record(uri, this.title, s.duration, this.artworkPath,
-        cur?.artistName ?? '', cur?.albumName ?? '', 'audio');
-    }
     if (this.sliderPreview < 0) {
-      this.onAbLoopCheck?.();
+      this.onAbLoopCheck?.(s.position);
     }
   }
 
@@ -193,6 +198,7 @@ export struct AudioPlayerPage {
   @Local abPointB: number = -1;
   @Local abActive: boolean = false;
   private lyricUri: string = '';
+  private snapLyricsOnReturn: boolean = false;
   private lyricVersion: number = 0;
   private lyricScroller: Scroller = new Scroller();
   private contentSwiper: SwiperController = new SwiperController();
@@ -205,7 +211,24 @@ export struct AudioPlayerPage {
   private sleepMillis: number = 0;
   private bookmarkIdSeq: number = 1;
 
+  private readonly visibilityChanged = (visible: boolean): void => {
+    if (!visible) {
+      this.lyricVersion++;
+      return;
+    }
+    if (this.closing) { return; }
+    this.vm.cancelDrag();
+    this.snapLyricsOnReturn = this.lyricsVisible;
+    this.lastLyricsTouch = this.lyricsVisible ? 1 : 0;
+    const version = this.lyricVersion;
+    this.vm.onChange(PlaybackService.snapshot());
+    if (this.lyricsLoading && version === this.lyricVersion && this.lyricUri === this.vm.uri) {
+      void this.loadLyrics(this.lyricUri, ++this.lyricVersion);
+    }
+  };
+
   aboutToAppear(): void {
+    AppContext.onVisibility(this.visibilityChanged);
     const s = PlaybackService.snapshot();
     this.vm.title = s.title;
     this.vm.artist = s.artist.length > 0 ? s.artist : (PlaybackService.getCurrent()?.artistName ?? '');
@@ -237,8 +260,8 @@ export struct AudioPlayerPage {
       this.vm.state = PlayState.IDLE;
       this.vm.waitingForUri = this.sourceRoute.uri;
     }
-    this.vm.onAbLoopCheck = () => {
-      if (this.abActive && this.abPointB > this.abPointA && this.vm.position >= this.abPointB - 200) {
+    this.vm.onAbLoopCheck = (position: number) => {
+      if (this.abActive && this.abPointB > this.abPointA && position >= this.abPointB - 200) {
         PlaybackService.seek(this.abPointA);
       }
     };
@@ -247,6 +270,7 @@ export struct AudioPlayerPage {
   }
 
   aboutToDisappear(): void {
+    AppContext.offVisibility(this.visibilityChanged);
     this.clearClosingLayoutWait();
     this.vm.detach();
     this.vm.onProgress = null;
@@ -1219,7 +1243,7 @@ export struct AudioPlayerPage {
   }
 
   private updateLyrics(): void {
-    if (this.vm.waitingForUri.length > 0) {
+    if (!AppContext.isForeground || this.vm.waitingForUri.length > 0) {
       return;
     }
     const uri: string = this.vm.uri;
@@ -1233,7 +1257,7 @@ export struct AudioPlayerPage {
       this.lastLyricsTouch = 0;
       const version: number = ++this.lyricVersion;
       this.lyricsLoading = uri.length > 0;
-      void this.loadLyrics(uri, version);
+      if (uri.length > 0) { void this.loadLyrics(uri, version); }
     }
     const index: number = EmbeddedLyrics.activeLine(this.lyrics, this.vm.position);
     const changed: boolean = index !== this.lyricIndex;
@@ -1241,13 +1265,14 @@ export struct AudioPlayerPage {
     if (this.lyricsVisible && index >= 0 && (changed || this.lastLyricsTouch > 0)
       && Date.now() - this.lastLyricsTouch > 4000) {
       this.lastLyricsTouch = 0;
-      this.lyricScroller.scrollToIndex(index, true, ScrollAlign.CENTER);
+      this.lyricScroller.scrollToIndex(index, !this.snapLyricsOnReturn, ScrollAlign.CENTER);
+      this.snapLyricsOnReturn = false;
     }
   }
 
   private async loadLyrics(uri: string, version: number): Promise<void> {
     const document: LyricsDocument = await EmbeddedLyrics.load(uri);
-    if (version !== this.lyricVersion) {
+    if (version !== this.lyricVersion || !AppContext.isForeground || uri !== this.vm.uri) {
       return;
     }
     this.lyrics = document;

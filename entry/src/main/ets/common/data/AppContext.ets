@@ -7,6 +7,34 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 export class AppContext {
   private static context: common.UIAbilityContext | null = null;
   private static backgroundListeners: Array<() => void> = [];
+  private static foreground: boolean = true;
+  private static visibilityListeners: Set<(visible: boolean) => void> = new Set();
+
+  static get isForeground(): boolean {
+    return AppContext.foreground;
+  }
+
+  static onVisibility(listener: (visible: boolean) => void): void {
+    AppContext.visibilityListeners.add(listener);
+  }
+
+  static offVisibility(listener: (visible: boolean) => void): void {
+    AppContext.visibilityListeners.delete(listener);
+  }
+
+  static setForeground(visible: boolean): void {
+    if (visible === AppContext.foreground) { return; }
+    AppContext.foreground = visible;
+    const listeners = Array.from(AppContext.visibilityListeners);
+    for (const listener of listeners) {
+      if (!AppContext.visibilityListeners.has(listener)) { continue; }
+      try {
+        listener(visible);
+      } catch (e) {
+        hilog.warn(0x0001, 'VLC', 'Visibility listener failed: %{public}s', (e as Error).message);
+      }
+    }
+  }
   private static formatTestMode: boolean = false;
   private static formatTestLimit: number = 0;
   private static formatTestStart: number = 0;
@@ -92,6 +120,7 @@ export class AppContext {
 
   /** EntryAbility.onBackground 调用,广播给当前页面。 */
   static notifyAppBackground(): void {
+    AppContext.setForeground(false);
     hilog.info(0x0001, 'VLC', '[VLC] notifyAppBackground listeners=%{public}d',
       AppContext.backgroundListeners.length);
     const copy: Array<() => void> = AppContext.backgroundListeners.slice();
